@@ -1,16 +1,12 @@
 param (
 	[parameter(Position = 0, HelpMessage = "Option for preventing XML settings output")]
-	[ValidateSet($false, $true)]
-	[string]$NoXMLOutput = $false,
+	[bool]$NoXMLOutput = $false,
 	[parameter(Position = 0, HelpMessage = "Option for preventing XML settings output")]
-	[ValidateSet($false, $true)]
-	[string]$RunSilent = $false,
+	[bool]$RunSilent = $false,
 	[parameter(Position = 0, HelpMessage = "Option for running locked down tabs")]
-	[ValidateSet($false, $true)]
-	[string]$OptionLocked = $false,
+	[bool]$OptionLocked = $false,
 	[parameter(Position = 0, HelpMessage = "Option to configure Azure tenant information for Intune native management")]
-	[ValidateSet($false, $true)]
-	[string]$IntuneOnly = $false,
+	[bool]$IntuneOnly = $false,
 	[parameter(Position = 0, ParameterSetName = "AzureProvisioning", HelpMessage = "Option to configure Azure tenant information for Intune native management")]
 	[switch]$AzureProvisioning
 )
@@ -129,8 +125,20 @@ param (
 	7.2.0 - (2022-02-12)	Mostly bug fixes and Windows 10 22H2 support
 	7.2.1 - (2022-20-12)	Added fix for Dell BIOS packages not showing in the CSV summary output
 	7.2.2 - (2023-10-01)	Bug fixes
+	7.2.3 - (2024-25-02)	Added support for Windows 11 23H2/24H2/25H2. Please note that Microsoft Surface links for 23H2 will follow in the next update
+			Minor bug fixes
+			Compile order issue bugs resolved in hotfix with SHA 256 6b3e8a777bbc567b4be33be593d563109ce9ec205ba9a5864f90d6e4ad986b1b
+
 	#>
 
+$Script:ConfirmProxyAccessUrl = 'https://www.google.com'
+$DriverPkgSourceFolderName = '02-DriverPackages'
+$BIOSPkgSourceFolderName = '08-BIOSPackages'
+$FallbackDriverFolderName = "\02 - TEST\01 - OSD"
+$ConfigMgrPackageProdDriverFolderName = "01 - PROD\01 - OSD"# "\Package\Driver Packages\$Make"
+$ConfigMgrPackageProdBIOSFolderName = "01 - PROD\01 - OSD" # "\Package\BIOS Packages\$Make"
+$ConfigMgrPackageTestDriverFolderName = "02 - TEST\01 - OSD" # "\Package\Driver Packages\$Make"
+$ConfigMgrPackageTestBIOSFolderName = "02 - TEST\01 - OSD" # "\Package\BIOS Packages\$Make"
 
 # Write Initialisation State
 Write-Output "[Start Up]"
@@ -142,6 +150,106 @@ $global:NoXMLOutput = $NoXMLOutput
 $global:RunSilent = $RunSilent
 $global:OptionLocked = $OptionLocked
 $global:IntuneOnly = $IntuneOnly
+
+Function Test-IsIPAddress {
+    [CmdletBinding()]
+    Param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [String]$String
+    )
+
+    $IPPattern = '^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|\*)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|\*)?$'
+    If (($String -notmatch $IPPattern) -or ($String.GetEnumerator().Where({$_ -eq '*'}).count -gt 1)) {
+        return $false
+    }
+    ElseIf ($String -match '\*') {
+        $String = $String.Replace("*","1")
+    }
+
+    Try {
+        $null = [ipaddress]$String
+        return $true
+    }
+    Catch {
+        $Error.RemoveAt(0)
+        return $false
+    }
+}
+
+Function Add-TrustedSite {
+    [CmdletBinding()]
+    Param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [String[]]$Path
+    )
+
+    $DomainKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains'
+    $RangeKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Ranges'
+    :NextPath foreach ($p in $Path) {
+        Write-Verbose -Message "Parsing '$p'"
+        If ($p -notmatch '^\\\\') {
+            Write-Verbose -Message "Path is not a UNC one, no action needed"
+            continue NextPath
+        }
+        Else {
+            $p = $p -replace '\\\\([^\\]+)\\.+','$1' -replace '^\\\\'
+            Write-Verbose -Message "First part : $p"
+
+            If (($p -match '^[\d\.\*]+$') -and (Test-IsIPAddress -String $p)) {
+                If (! (Test-Path -Path $RangeKey)) {
+                    $null = New-Item -Path $RangeKey -Force
+                    $LastRange = 0
+                }
+                ElseIf ($null -ne (Get-ChildItem -Path $RangeKey -Recurse | Where-Object {$_.GetValue(':Range') -eq $p})) {
+                    Write-Verbose -Message "Range '$p' already exists, skipping"
+                    continue NextPath
+                }
+                Else {
+                    [int]$LastRange = [int[]]((Get-ChildItem -Path $RangeKey | Select-Object -ExpandProperty pschildname) -replace 'range') | Sort-Object -Descending | Select-Object -First 1
+                }
+                Write-Verbose -Message "'$p' is a range. Last range was $LastRange"
+                $LastRange++
+                $Key = "$RangeKey\Range$LastRange"
+                If (! (Test-Path -Path $Key)) {
+                    $null = New-Item -Path $key -Force
+                }
+                Write-Verbose -Message "Writing values * and :Range in key '$Key'"
+                $null = New-ItemProperty -Path $Key -Name '*' -PropertyType dword -Value 1 -Force
+                $null = New-ItemProperty -Path $Key -Name ':Range' -PropertyType String -Value $p -Force
+            }
+            ElseIf ($p -match '^[\w\.-\\]+$') {
+                $splited = New-Object -TypeName System.Collections.ArrayList -ArgumentList (,($p.Split(".")))
+                Write-Verbose -Message "Splited path ($($splited.Count) parts) : $($splited -join ' ,')"
+                
+                Switch ($splited.count) {
+                    0 {
+                        continue NextPath
+                    }
+                    1 {
+                        continue NextPath
+                    }
+                    2 {
+                        $SubKey = $p
+                    }
+                    {$_ -ge 3} {
+                        $suffix = $splited[-2..-1] -join '.'
+                        $SubKey = "$suffix\$(($splited | Select-Object -First ($splited.count - 2)) -join '.')"
+                    }
+                }
+                $Key = "$DomainKey\$SubKey"
+                Write-Verbose -Message "Writing value * in key '$Key'"
+                If (! (Test-Path -Path $Key)) {
+                    $null = New-Item -Path $key -Force
+                }
+                $null = New-ItemProperty -Path $Key -Name '*' -PropertyType dword -Value 1 -Force
+            }
+            Else {
+                Write-Warning -Message "Wrong format"
+            }
+        }
+    }
+}
+
 
 function Get-ScriptDirectory {
 	[OutputType([string])]
@@ -235,7 +343,7 @@ function Import-PSModules {
 	
 	if ($ModuleName -in $AvailableModules.Name) {
 		Write-LogEntry -Value "- Importing module $ModuleName" -Severity 1 -WriteOutput
-		Import-Module -Name $ModuleName 
+		Import-Module -Name $ModuleName -Verbose:$false
 	} else {
 		Write-LogEntry -Value "[Warning] - Unable to import/find $ModuleName. Please install the required module." -Severity 2
 	}
@@ -338,16 +446,29 @@ function Show-MainForm_psf
                         {
                             using (Graphics g = this.CreateGraphics())
                             {
+								if (_SetProgressBarColors)
+								{
+									SolidBrush brush = null;
+									Rectangle rec = new Rectangle(0, 0, this.Width, this.Height);
+									double scaleFactor = (((double)Value - (double)Minimum) / ((double)Maximum - (double)Minimum));
+									if (ProgressBarRenderer.IsSupported)
+										ProgressBarRenderer.DrawHorizontalBar(g, rec);
+									rec.Width = (int)((rec.Width * scaleFactor) - 4);
+									rec.Height -= 4;
+									brush = new SolidBrush(this.BackColor);
+									g.FillRectangle(brush, 2, 2, rec.Width, rec.Height);
+								}
                                 using (StringFormat stringFormat = new StringFormat(StringFormatFlags.NoWrap))
                                 {
                                     stringFormat.Alignment = StringAlignment.Center;
                                     stringFormat.LineAlignment = StringAlignment.Center;
-                                    if (!string.IsNullOrEmpty(this.Text))
-                                        g.DrawString(this.Text, this.Font, Brushes.Black, this.ClientRectangle, stringFormat);
+									var fontbrush = new SolidBrush(_SetProgressBarColors? this.ForeColor : System.Drawing.Color.Black);
+									if (!string.IsNullOrEmpty(this.Text))
+                                        g.DrawString(this.Text, this.Font, fontbrush, this.ClientRectangle, stringFormat);
                                     else
                                     {
                                         int percent = (int)(((double)Value / (double)Maximum) * 100);
-                                        g.DrawString(percent.ToString() + "%", this.Font, Brushes.Black, this.ClientRectangle, stringFormat);
+                                        g.DrawString(percent.ToString() + "%", this.Font, fontbrush, this.ClientRectangle, stringFormat);
                                     }
                                 }
                             }
@@ -366,6 +487,15 @@ function Show-MainForm_psf
                         base.Text = value;
                         Invalidate();
                     }
+                }
+
+                bool _SetProgressBarColors = false;
+
+       
+                public bool SetProgressBarColors
+                {
+                    get { return _SetProgressBarColors; }
+                    set { _SetProgressBarColors = value; Invalidate(); }
                 }
 	        }
         }
@@ -630,6 +760,15 @@ function Show-MainForm_psf
 	$SiteServerInput = New-Object 'System.Windows.Forms.TextBox'
 	$SiteServerLabel = New-Object 'System.Windows.Forms.Label'
 	$SiteCodeLabel = New-Object 'System.Windows.Forms.Label'
+	$HPCMSLTab = New-Object 'System.Windows.Forms.TabPage'
+	$HPCMSLOptionsGroup = New-Object 'System.Windows.Forms.GroupBox'
+	$textbox14 = New-Object 'System.Windows.Forms.TextBox'
+	$textbox13 = New-Object 'System.Windows.Forms.TextBox'
+	$HPCMSLLatestVer = New-Object 'System.Windows.Forms.TextBox'
+	$HPCMSLInstalVer = New-Object 'System.Windows.Forms.TextBox'
+	$buttonUpdateCMSLModule = New-Object 'System.Windows.Forms.Button'
+	$checkboxBuildHPCMSLDriverPac = New-Object 'System.Windows.Forms.CheckBox'
+	$textbox10 = New-Object 'System.Windows.Forms.TextBox'
 	$PackageOptionsTab = New-Object 'System.Windows.Forms.TabPage'
 	$DPGroupBox = New-Object 'System.Windows.Forms.GroupBox'
 	$EnableBinaryDifCheckBox = New-Object 'System.Windows.Forms.CheckBox'
@@ -1101,18 +1240,21 @@ function Show-MainForm_psf
 			
 			# Check for Internet Explorer .NET Components
 			if ((Test-Path -Path (Join-Path -Path "${env:ProgramFiles(x86)}" -ChildPath "Microsoft.NET\Primary Interop Assemblies\Microsoft.mshtml.dll")) -eq $false) {
+<# 
 				global:Write-LogEntry -Value "======== COMPATIBILITY ISSUE DETECTED ========" -Severity 3
 				global:Write-ErrorOutput -Message "Error: Required .Net Internet Explorer components missing. Lenovo downloads disabled." -Severity 3
 				global:Write-LogEntry -Value "Visual Studio isolated shell components can be downloaded from - https://visualstudio.microsoft.com/vs/older-downloads/isolated-shell/" -Severity 3
 				global:Write-LogEntry -Value "No warranties provided, install at your own risk." -Severity 3
 				$global:LenovoDisable = $true
+#>
 				$LenovoCheckBox.Enabled = $false
+				$global:LenovoDisable = $false
 				$LenovoCheckBox.Checked = $false
 			} else {
 				$global:LenovoDisable = $false
 			}
 			
-			if ($global:RunSilent -eq "True") {
+			if ($global:RunSilent -eq $true) {
 				global:Write-LogEntry -Value "Mode: Silent running switch enabled" -Severity 2 -SkipGuiLog $true
 				$ErrorActionPreference = "Stop"
 				Write-Host "=== MSEndpointMgr Download Automation Tool - Silent Running ==="
@@ -1128,14 +1270,19 @@ function Show-MainForm_psf
 				$MainForm.Close()
 			} else {
 				$MainForm.WindowState = 'Normal'
-				$ReleaseNotesText.Text = (Invoke-WebRequest -Uri $ReleaseNotesURL -UseBasicParsing).Content
-				If (($ScriptRelease -ne $null) -and ($ScriptRelease -lt $NewRelease)) {
-					global:Write-LogEntry -Value "Update Alert: Newer Version Available - $NewRelease" -Severity 2 -SkipGuiLog $true
-					global:Write-LogEntry -Value "Update Alert: Opening New Version Form" -Severity 2 -SkipGuiLog $true
-					Set-UpdateNotice
-					$SelectionTabs.SelectedTab = $AboutTab
+				Try {
+					$ReleaseNotesText.Text = (Invoke-WebRequest -Uri $ReleaseNotesURL -UseBasicParsing -EA Stop).Content
+					If (($ScriptRelease -ne $null) -and ($ScriptRelease -lt $NewRelease)) {
+						global:Write-LogEntry -Value "Update Alert: Newer Version Available - $NewRelease" -Severity 2 -SkipGuiLog $true
+						global:Write-LogEntry -Value "Update Alert: Opening New Version Form" -Severity 2 -SkipGuiLog $true
+						Set-UpdateNotice
+						$SelectionTabs.SelectedTab = $AboutTab
+					}
+					Update-ModeList $SiteServerInput.Text $SiteCodeText.Text
 				}
-				Update-ModeList $SiteServerInput.Text $SiteCodeText.Text
+				Catch {
+					global:Write-LogEntry -Value "Failed to fetch the release notes from [$ReleaseNotesURL]: $($_.Exception.Message)" -Severity 3
+				}
 			}
 			
 			if ((Get-ScheduledTask | Where-Object {
@@ -1161,7 +1308,7 @@ function Show-MainForm_psf
 		Invoke-RunningLog
 		global:Write-LogEntry -Value "- Validating all required selections have been made" -Severity 1
 		if ($UseProxyServerCheckbox.Checked -eq $true) {
-			Confirm-ProxyAccess -ProxyServer $ProxyServerInput.Text -UserName $ProxyUserInput.Text -Password $ProxyPswdInput.Text -URL $URL
+			Confirm-ProxyAccess -ProxyServer $ProxyServerInput.Text -UserName $ProxyUserInput.Text -Password $ProxyPswdInput.Text -URL $Script:ConfirmProxyAccessUrl
 		}
 		Confirm-Settings
 		if ($global:Validation -eq $true) {
@@ -1854,7 +2001,35 @@ function Show-MainForm_psf
 		global:Write-LogEntry -Value "======== Cleaning Up Temporary Files ========" -Severity 1
 		global:Write-LogEntry -Value "- Removing Temp Folders & Source XML/CAB Files" -Severity 1 -SkipGuiLog $true
 		# Clean Up Temp Driver Folders
-		Get-ChildItem -Path $global:TempDirectory -Recurse -Directory | Remove-Item -Recurse -Force
+		$FolderList = Get-ChildItem -Path $global:TempDirectory -Directory | Select-Object -ExpandProperty FullName
+		
+		foreach ($Item in $FolderList) {
+			If (("$item" -ne '') -and (Test-Path -Path $item)) {
+				Try {
+					$Type = (Get-Item -Path $Item | Select-Object -First 1).GetType().Name
+					Switch ($Type) {
+						'FileInfo' {
+							Remove-Item -Path $Item -Force -ErrorAction Stop -Confirm:$False
+						}
+						'DirectoryInfo' {
+							Get-ChildItem -Path $item -Recurse -File -ErrorAction Ignore -Verbose | Remove-Item -Force -ErrorAction Stop -Confirm:$False -Verbose
+							Get-ChildItem -Path $Item -Recurse -Directory -ErrorAction Ignore -Verbose | Remove-Item -Recurse -Force -ErrorAction Stop -Confirm:$False -Verbose
+							If (Test-Path -Path $Item) {
+								Remove-Item -Path $item -Force -Recurse -ErrorAction Stop -Confirm:$False
+							}
+						}
+						Default {
+							Remove-Item -Path $item -Force -Recurse -ErrorAction Stop -Confirm:$False -Verbose
+						}
+					}
+					global:Write-LogEntry -Value "- Removed [$Type] '$item'" -Severity 1 -SkipGuiLog $true
+				}
+				Catch {
+					global:Write-LogEntry -Value "- Failed to remove '$item' : $($_.Exception.Message)" -Severity 2 -SkipGuiLog $true
+				}
+			}
+		}
+
 		# Clean Up Temp XML & CAB Sources
 		Get-ChildItem -Path $global:TempDirectory -Recurse -File | Where-Object {
 			($_.Name -match ".cab") -or ($_.Name -match ".xml") -and ($_.CreationTime -lt (Get-Date).AddDays(-7))
@@ -2197,6 +2372,74 @@ function Show-MainForm_psf
 			}
 		}
 	}
+		
+	#region Control Helper Functions
+	<#
+		.SYNOPSIS
+			Sets the emulation of the WebBrowser control for the application.
+		
+		.DESCRIPTION
+			Sets the emulation of the WebBrowser control for the application using the installed version of IE.
+			This improves the WebBrowser control compatibility with newer html features.
+		
+		.PARAMETER ExecutableName
+			The name of the executable E.g. PowerShellStudio.exe.
+			Default Value: The running executable name.
+		
+		.EXAMPLE
+			PS C:\> Set-WebBrowserEmulation
+	
+		.EXAMPLE
+			PS C:\> Set-WebBrowserEmulation PowerShell.exe
+	#>
+	function Set-WebBrowserEmulation
+	{
+		param
+		(
+			[ValidateNotNullOrEmpty()]
+			[string]
+			$ExecutableName = [System.IO.Path]::GetFileName([System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+		)
+		
+		#region Get IE Version
+		$valueNames = 'svcVersion', 'svcUpdateVersion', 'Version', 'W2kVersion'
+		
+		$version = 0;
+		for ($i = 0; $i -lt $valueNames.Length; $i++)
+		{
+			$objVal = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Internet Explorer', $valueNames[$i], '0')
+			$strVal = [System.Convert]::ToString($objVal)
+			if ($strVal)
+			{
+				$iPos = $strVal.IndexOf('.')
+				if ($iPos -gt 0)
+				{
+					$strVal = $strVal.Substring(0, $iPos)
+				}
+				
+				$res = 0;
+				if ([int]::TryParse($strVal, [ref]$res))
+				{
+					$version = [Math]::Max($version, $res)
+				}
+			}
+		}
+		
+		if ($version -lt 7)
+		{
+			$version = 7000
+		}
+		else
+		{
+			$version = $version * 1000
+		}
+		#endregion
+		
+		[Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\SOFTWARE\Microsoft\Internet Explorer\Main\FeatureControl\FEATURE_BROWSER_EMULATION', $ExecutableName, $version)
+	}
+	
+	
+	#endregion
 	
 	# --End User Generated Script--
 	#----------------------------------------------
@@ -2283,6 +2526,12 @@ function Show-MainForm_psf
 		$script:MainForm_ConifgSiteInstruction = $ConifgSiteInstruction.Text
 		$script:MainForm_SiteCodeText = $SiteCodeText.Text
 		$script:MainForm_SiteServerInput = $SiteServerInput.Text
+		$script:MainForm_textbox14 = $textbox14.Text
+		$script:MainForm_textbox13 = $textbox13.Text
+		$script:MainForm_HPCMSLLatestVer = $HPCMSLLatestVer.Text
+		$script:MainForm_HPCMSLInstalVer = $HPCMSLInstalVer.Text
+		$script:MainForm_checkboxBuildHPCMSLDriverPac = $checkboxBuildHPCMSLDriverPac.Checked
+		$script:MainForm_textbox10 = $textbox10.Text
 		$script:MainForm_EnableBinaryDifCheckBox = $EnableBinaryDifCheckBox.Checked
 		$script:MainForm_DistributionPriorityCombo = $DistributionPriorityCombo.Text
 		$script:MainForm_DistributionPriorityCombo_SelectedItem = $DistributionPriorityCombo.SelectedItem
@@ -2522,6 +2771,8 @@ function Show-MainForm_psf
 	$ConfigMgrDPOptionsTab.SuspendLayout()
 	$PackageCreation.SuspendLayout()
 	$groupbox1.SuspendLayout()
+	$HPCMSLTab.SuspendLayout()
+	$HPCMSLOptionsGroup.SuspendLayout()
 	$PackageOptionsTab.SuspendLayout()
 	$DPGroupBox.SuspendLayout()
 	$DPSelectionsTabs.SuspendLayout()
@@ -6580,7 +6831,7 @@ AAAA///////////wAAAAAAAA/////////////////8AAAAD///////////4AAAAAAAf/////////
 	$MainForm.Name = 'MainForm'
 	$MainForm.Padding = '0, 0, 0, 10'
 	$MainForm.StartPosition = 'CenterScreen'
-	$MainForm.Text = 'Driver Automation Tool: Version 7.2.2'
+	$MainForm.Text = 'Driver Automation Tool: Version 7.2.3'
 	$MainForm.add_FormClosing($MainForm_FormClosing)
 	$MainForm.add_Load($MainForm_Load)
 	$MainForm.add_Shown($MainForm_Shown)
@@ -7381,6 +7632,9 @@ AABJRU5ErkJgggs='))
 	$OSComboBox.Font = [System.Drawing.Font]::new('Segoe UI', '10')
 	$OSComboBox.ForeColor = [System.Drawing.Color]::Black 
 	$OSComboBox.FormattingEnabled = $True
+	[void]$OSComboBox.Items.Add('Windows 11 25H2')
+	[void]$OSComboBox.Items.Add('Windows 11 24H2')
+	[void]$OSComboBox.Items.Add('Windows 11 23H2')
 	[void]$OSComboBox.Items.Add('Windows 11 22H2')
 	[void]$OSComboBox.Items.Add('Windows 11 21H2')
 	[void]$OSComboBox.Items.Add('Windows 11')
@@ -8689,6 +8943,7 @@ rkJgggs='))
 	# SettingsTabs
 	#
 	$SettingsTabs.Controls.Add($ConfigMgrDPOptionsTab)
+	$SettingsTabs.Controls.Add($HPCMSLTab)
 	$SettingsTabs.Controls.Add($PackageOptionsTab)
 	$SettingsTabs.Anchor = 'Top, Bottom, Left, Right'
 	$SettingsTabs.Location = New-Object System.Drawing.Point(4, 83)
@@ -9175,6 +9430,139 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$SiteCodeLabel.Text = 'Site Code'
 	$SiteCodeLabel.UseCompatibleTextRendering = $True
 	#
+	# HPCMSLTab
+	#
+	$HPCMSLTab.Controls.Add($HPCMSLOptionsGroup)
+	$HPCMSLTab.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$HPCMSLTab.Location = New-Object System.Drawing.Point(4, 26)
+	$HPCMSLTab.Name = 'HPCMSLTab'
+	$HPCMSLTab.Padding = '3, 3, 3, 3'
+	$HPCMSLTab.Size = New-Object System.Drawing.Size(1234, 477)
+	$HPCMSLTab.TabIndex = 6
+	$HPCMSLTab.Text = 'HP CMSL Integration'
+	#
+	# HPCMSLOptionsGroup
+	#
+	$HPCMSLOptionsGroup.Controls.Add($textbox14)
+	$HPCMSLOptionsGroup.Controls.Add($textbox13)
+	$HPCMSLOptionsGroup.Controls.Add($HPCMSLLatestVer)
+	$HPCMSLOptionsGroup.Controls.Add($HPCMSLInstalVer)
+	$HPCMSLOptionsGroup.Controls.Add($buttonUpdateCMSLModule)
+	$HPCMSLOptionsGroup.Controls.Add($checkboxBuildHPCMSLDriverPac)
+	$HPCMSLOptionsGroup.Controls.Add($textbox10)
+	$HPCMSLOptionsGroup.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$HPCMSLOptionsGroup.Font = [System.Drawing.Font]::new('Segoe UI', '9.75', [System.Drawing.FontStyle]'Bold')
+	$HPCMSLOptionsGroup.Location = New-Object System.Drawing.Point(12, 6)
+	$HPCMSLOptionsGroup.Name = 'HPCMSLOptionsGroup'
+	$HPCMSLOptionsGroup.Size = New-Object System.Drawing.Size(1206, 465)
+	$HPCMSLOptionsGroup.TabIndex = 0
+	$HPCMSLOptionsGroup.TabStop = $False
+	$HPCMSLOptionsGroup.Text = 'HP CMSL Options'
+	#
+	# textbox14
+	#
+	$textbox14.Anchor = 'Bottom, Left'
+	$textbox14.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$textbox14.BorderStyle = 'None'
+	$textbox14.Font = [System.Drawing.Font]::new('Segoe UI', '9.75')
+	$textbox14.ForeColor = [System.Drawing.Color]::Black 
+	$textbox14.Location = New-Object System.Drawing.Point(22, 207)
+	$textbox14.Multiline = $True
+	$textbox14.Name = 'textbox14'
+	$textbox14.ReadOnly = $True
+	$textbox14.Size = New-Object System.Drawing.Size(442, 72)
+	$textbox14.TabIndex = 114
+	$textbox14.TabStop = $False
+	$textbox14.Text = 'It is recommended that you are running the latest version of the HP CMSL for maximum compatibility. Click on the "Update CMSL Module" where you have access to the PS Gallery, or alternatively replace the module manually.'
+	#
+	# textbox13
+	#
+	$textbox13.Anchor = 'Bottom, Left'
+	$textbox13.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$textbox13.BorderStyle = 'None'
+	$textbox13.Font = [System.Drawing.Font]::new('Segoe UI Semibold', '9.75', [System.Drawing.FontStyle]'Bold')
+	$textbox13.ForeColor = [System.Drawing.Color]::Black 
+	$textbox13.Location = New-Object System.Drawing.Point(22, 184)
+	$textbox13.Multiline = $True
+	$textbox13.Name = 'textbox13'
+	$textbox13.ReadOnly = $True
+	$textbox13.Size = New-Object System.Drawing.Size(178, 23)
+	$textbox13.TabIndex = 113
+	$textbox13.TabStop = $False
+	$textbox13.Text = 'CMSL Version Information'
+	#
+	# HPCMSLLatestVer
+	#
+	$HPCMSLLatestVer.Anchor = 'Bottom, Left'
+	$HPCMSLLatestVer.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$HPCMSLLatestVer.BorderStyle = 'None'
+	$HPCMSLLatestVer.Font = [System.Drawing.Font]::new('Segoe UI', '9.75')
+	$HPCMSLLatestVer.ForeColor = [System.Drawing.Color]::Black 
+	$HPCMSLLatestVer.Location = New-Object System.Drawing.Point(22, 336)
+	$HPCMSLLatestVer.Multiline = $True
+	$HPCMSLLatestVer.Name = 'HPCMSLLatestVer'
+	$HPCMSLLatestVer.ReadOnly = $True
+	$HPCMSLLatestVer.Size = New-Object System.Drawing.Size(178, 23)
+	$HPCMSLLatestVer.TabIndex = 112
+	$HPCMSLLatestVer.TabStop = $False
+	$HPCMSLLatestVer.Text = 'Current Version: 1.6.9'
+	#
+	# HPCMSLInstalVer
+	#
+	$HPCMSLInstalVer.Anchor = 'Bottom, Left'
+	$HPCMSLInstalVer.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$HPCMSLInstalVer.BorderStyle = 'None'
+	$HPCMSLInstalVer.Font = [System.Drawing.Font]::new('Segoe UI', '9.75')
+	$HPCMSLInstalVer.ForeColor = [System.Drawing.Color]::Black 
+	$HPCMSLInstalVer.Location = New-Object System.Drawing.Point(22, 307)
+	$HPCMSLInstalVer.Multiline = $True
+	$HPCMSLInstalVer.Name = 'HPCMSLInstalVer'
+	$HPCMSLInstalVer.ReadOnly = $True
+	$HPCMSLInstalVer.Size = New-Object System.Drawing.Size(178, 23)
+	$HPCMSLInstalVer.TabIndex = 111
+	$HPCMSLInstalVer.TabStop = $False
+	$HPCMSLInstalVer.Text = 'Installed Version: 1.6.7'
+	#
+	# buttonUpdateCMSLModule
+	#
+	$buttonUpdateCMSLModule.BackColor = [System.Drawing.Color]::FromArgb(255, 64, 64, 64)
+	$buttonUpdateCMSLModule.FlatStyle = 'Popup'
+	$buttonUpdateCMSLModule.ForeColor = [System.Drawing.Color]::White 
+	$buttonUpdateCMSLModule.Location = New-Object System.Drawing.Point(22, 381)
+	$buttonUpdateCMSLModule.Margin = '4, 4, 4, 4'
+	$buttonUpdateCMSLModule.Name = 'buttonUpdateCMSLModule'
+	$buttonUpdateCMSLModule.Size = New-Object System.Drawing.Size(195, 27)
+	$buttonUpdateCMSLModule.TabIndex = 110
+	$buttonUpdateCMSLModule.Text = 'Update CMSL Module'
+	$buttonUpdateCMSLModule.UseCompatibleTextRendering = $True
+	$buttonUpdateCMSLModule.UseVisualStyleBackColor = $False
+	#
+	# checkboxBuildHPCMSLDriverPac
+	#
+	$checkboxBuildHPCMSLDriverPac.Font = [System.Drawing.Font]::new('Segoe UI Semibold', '9.75', [System.Drawing.FontStyle]'Bold')
+	$checkboxBuildHPCMSLDriverPac.Location = New-Object System.Drawing.Point(22, 127)
+	$checkboxBuildHPCMSLDriverPac.Name = 'checkboxBuildHPCMSLDriverPac'
+	$checkboxBuildHPCMSLDriverPac.Size = New-Object System.Drawing.Size(292, 24)
+	$checkboxBuildHPCMSLDriverPac.TabIndex = 104
+	$checkboxBuildHPCMSLDriverPac.Text = 'Build HP CMSL Driver Packages'
+	$checkboxBuildHPCMSLDriverPac.UseVisualStyleBackColor = $True
+	#
+	# textbox10
+	#
+	$textbox10.Anchor = 'Bottom, Left'
+	$textbox10.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$textbox10.BorderStyle = 'None'
+	$textbox10.Font = [System.Drawing.Font]::new('Segoe UI', '9.75')
+	$textbox10.ForeColor = [System.Drawing.Color]::Black 
+	$textbox10.Location = New-Object System.Drawing.Point(22, 55)
+	$textbox10.Multiline = $True
+	$textbox10.Name = 'textbox10'
+	$textbox10.ReadOnly = $True
+	$textbox10.Size = New-Object System.Drawing.Size(442, 58)
+	$textbox10.TabIndex = 103
+	$textbox10.TabStop = $False
+	$textbox10.Text = 'The HP CMSL PowerShell module has been detected. The module can create driver packages using the most up to date drivers per platform, as opposed to the packaged SCCM driver package.'
+	#
 	# PackageOptionsTab
 	#
 	$PackageOptionsTab.Controls.Add($DPGroupBox)
@@ -9255,7 +9643,7 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$DPSelectionsTabs.Margin = '4, 4, 4, 4'
 	$DPSelectionsTabs.Name = 'DPSelectionsTabs'
 	$DPSelectionsTabs.SelectedIndex = 0
-	$DPSelectionsTabs.Size = New-Object System.Drawing.Size(864, 289)
+	$DPSelectionsTabs.Size = New-Object System.Drawing.Size(838, 289)
 	$DPSelectionsTabs.SizeMode = 'FillToRight'
 	$DPSelectionsTabs.TabIndex = 80
 	#
@@ -9267,7 +9655,7 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$DPointTab.Margin = '4, 4, 4, 4'
 	$DPointTab.Name = 'DPointTab'
 	$DPointTab.Padding = '3, 3, 3, 3'
-	$DPointTab.Size = New-Object System.Drawing.Size(856, 259)
+	$DPointTab.Size = New-Object System.Drawing.Size(830, 259)
 	$DPointTab.TabIndex = 0
 	$DPointTab.Text = 'Distribution Points'
 	#
@@ -9296,7 +9684,7 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$DPGridView.RowHeadersVisible = $False
 	$DPGridView.RowTemplate.Height = 24
 	$DPGridView.SelectionMode = 'FullRowSelect'
-	$DPGridView.Size = New-Object System.Drawing.Size(850, 253)
+	$DPGridView.Size = New-Object System.Drawing.Size(824, 253)
 	$DPGridView.TabIndex = 0
 	$DPGridView.add_CurrentCellDirtyStateChanged($DPGridView_CurrentCellDirtyStateChanged)
 	#
@@ -9308,7 +9696,7 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$DPGroupTab.Margin = '4, 4, 4, 4'
 	$DPGroupTab.Name = 'DPGroupTab'
 	$DPGroupTab.Padding = '3, 3, 3, 3'
-	$DPGroupTab.Size = New-Object System.Drawing.Size(856, 259)
+	$DPGroupTab.Size = New-Object System.Drawing.Size(830, 259)
 	$DPGroupTab.TabIndex = 1
 	$DPGroupTab.Text = 'Distribution Point Groups'
 	#
@@ -9329,7 +9717,7 @@ Note: Please ensure that you have the Configuration Manager Console installed an
 	$DPGGridView.RowHeadersVisible = $False
 	$DPGGridView.RowTemplate.Height = 24
 	$DPGGridView.SelectionMode = 'FullRowSelect'
-	$DPGGridView.Size = New-Object System.Drawing.Size(850, 253)
+	$DPGGridView.Size = New-Object System.Drawing.Size(824, 253)
 	$DPGGridView.TabIndex = 1
 	$DPGGridView.add_CurrentCellDirtyStateChanged($DPGGridView_CurrentCellDirtyStateChanged)
 	#
@@ -12060,6 +12448,22 @@ gjq+RIZ1KDIOt+A1qEa5fIX7cEodF5NhG8mwjWTYPlXnH3rcbtR1CciLAAAAAElFTkSuQmCCCw=='))
 	$LogPanel.Size = New-Object System.Drawing.Size(1230, 481)
 	$LogPanel.TabIndex = 72
 	#
+	# ProgressListBox
+	#
+	$ProgressListBox.Anchor = 'Top, Bottom, Left'
+	$ProgressListBox.BackColor = [System.Drawing.Color]::WhiteSmoke 
+	$ProgressListBox.BorderStyle = 'None'
+	$ProgressListBox.Font = [System.Drawing.Font]::new('Segoe UI Semibold', '10')
+	$ProgressListBox.ForeColor = [System.Drawing.Color]::Black 
+	$ProgressListBox.FormattingEnabled = $True
+	$ProgressListBox.ItemHeight = 17
+	$ProgressListBox.Location = New-Object System.Drawing.Point(0, 0)
+	$ProgressListBox.Margin = '4, 3, 4, 3'
+	$ProgressListBox.Name = 'ProgressListBox'
+	$ProgressListBox.ScrollAlwaysVisible = $True
+	$ProgressListBox.Size = New-Object System.Drawing.Size(837, 476)
+	$ProgressListBox.TabIndex = 27
+	#
 	# RemainingDownloads
 	#
 	$RemainingDownloads.Anchor = 'Top, Bottom, Left, Right'
@@ -12191,7 +12595,7 @@ gjq+RIZ1KDIOt+A1qEa5fIX7cEodF5NhG8mwjWTYPlXnH3rcbtR1CciLAAAAAElFTkSuQmCCCw=='))
 	$JobStatus.TabIndex = 79
 	$JobStatus.Text = '- -'
 	$JobStatus.UseCompatibleTextRendering = $True
-	#
+<# 	#
 	# ProgressListBox
 	#
 	$ProgressListBox.Anchor = 'Top, Bottom, Left'
@@ -12206,7 +12610,7 @@ gjq+RIZ1KDIOt+A1qEa5fIX7cEodF5NhG8mwjWTYPlXnH3rcbtR1CciLAAAAAElFTkSuQmCCCw=='))
 	$ProgressListBox.Name = 'ProgressListBox'
 	$ProgressListBox.ScrollAlwaysVisible = $True
 	$ProgressListBox.Size = New-Object System.Drawing.Size(837, 442)
-	$ProgressListBox.TabIndex = 27
+	$ProgressListBox.TabIndex = 27 #>
 	#
 	# labelWarningsErrors
 	#
@@ -13285,6 +13689,8 @@ AABJRU5ErkJgggs='))
 	$DPSelectionsTabs.ResumeLayout()
 	$DPGroupBox.ResumeLayout()
 	$PackageOptionsTab.ResumeLayout()
+	$HPCMSLOptionsGroup.ResumeLayout()
+	$HPCMSLTab.ResumeLayout()
 	$groupbox1.ResumeLayout()
 	$PackageCreation.ResumeLayout()
 	$ConfigMgrDPOptionsTab.ResumeLayout()
@@ -13346,9 +13752,16 @@ AABJRU5ErkJgggs='))
 	[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 	
 	# Script Build Numbers
-	[version]$ScriptRelease = "7.2.2"
-	$ScriptBuildDate = "2022-12-31"
-	[version]$NewRelease = (Invoke-WebRequest -Uri "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data//DriverAutomationToolRev.txt" -UseBasicParsing).Content
+	[version]$ScriptRelease = "7.2.3"
+	$ScriptBuildDate = "2024-02-25"
+	$NewReleaseVersionUrl = "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data//DriverAutomationToolRev.txt"
+	try {
+		[version]$NewRelease = (Invoke-WebRequest -Uri $NewReleaseVersionUrl -UseBasicParsing -EA Stop).Content
+	}
+	Catch {
+		[version]$NewRelease = $ScriptRelease
+		global:Write-LogEntry -Value "Failed to fetch the new release version from [$NewReleaseVersionUrl]: $($_.Exception.Message)" -Severity 3
+	}
 	$ReleaseNotesURL = "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/DriverAutomationToolNotes.txt"
 	$OEMLinksURL = "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/OEMLinks.xml"
 	
@@ -13357,22 +13770,25 @@ AABJRU5ErkJgggs='))
 	$global:BitsOptions = @{
 		RetryInterval = "60"
 		RetryTimeout  = "180"
-		Priority	  = "Foreground"
+		Priority	  = "Normal"
 		TransferType  = "Download"
 	}
 	
 	# ConfigMgr Validation Initial State
-	New-Variable -Name "ConfigMgrValidation" -Value $False -Scope Global
+	New-Variable -Name "ConfigMgrValidation" -Value $False -Scope Global -Force
 	
 	# GraphAPI
-	New-Variable -Name "AuthToken" -Value $null -Scope global
+	New-Variable -Name "AuthToken" -Value $null -Scope global -Force
 	
 	# Azure Variables
-	New-Variable -Name "Susbscriptions" -Value $null -Scope global
+	New-Variable -Name "Susbscriptions" -Value $null -Scope global -Force
 	
 	# Windows Version Hash Table
 	$WindowsBuildHashTable = @{
-		'Win11-22H2' = "10.0.21621"
+		'Win11-25H2' = "10.0.26200"
+		'Win11-24H2' = "10.0.26100"
+		'Win11-23H2' = "10.0.22631"
+		'Win11-22H2' = "10.0.22621"
 		'Win11-21H2' = "10.0.22000"
 		'22H2'	     = "10.0.19045.1"
 		'21H2'	     = "10.0.19044.1"
@@ -13405,30 +13821,30 @@ AABJRU5ErkJgggs='))
 	}
 	
 	# Set Temp & Log Location	
-	[string]$global:TempDirectory = Join-Path $(Get-ScriptDirectory) -ChildPath "Temp"
-	[string]$global:LogDirectory = Join-Path $(Get-ScriptDirectory) -ChildPath "Logs"
-	[string]$global:SettingsDirectory = Join-Path $(Get-ScriptDirectory) -ChildPath "Settings"
+	$ScriptPath = Get-ScriptDirectory
+	[string]$global:TempDirectory = Join-Path $ScriptPath -ChildPath "Temp"
+	[string]$global:LogDirectory = Join-Path $ScriptPath -ChildPath "Logs"
+	[string]$global:SettingsDirectory = Join-Path $ScriptPath -ChildPath "Settings"
 	
 	# Logging Function
 	function global:Write-LogEntry {
 		param
 		(
 			[Parameter(Mandatory = $true,
-					   HelpMessage = 'Value added to the log file.')]
+				HelpMessage = 'Value added to the log file.')]
 			[ValidateNotNullOrEmpty()]
 			[string]$Value,
 			[Parameter(Mandatory = $true,
-					   HelpMessage = 'Severity for the log entry. 1 for Informational, 2 for Warning and 3 for Error.')]
-			[ValidateNotNullOrEmpty()]
+				HelpMessage = 'Severity for the log entry. 1 for Informational, 2 for Warning and 3 for Error.')]
 			[ValidateSet('1', '2', '3')]
+			[ValidateNotNullOrEmpty()]
 			[string]$Severity,
 			[Parameter(Mandatory = $false,
-					   HelpMessage = 'Name of the log file that the entry will written to.')]
+				HelpMessage = 'Name of the log file that the entry will written to.')]
 			[ValidateNotNullOrEmpty()]
 			[string]$FileName = "DriverAutomationTool.log",
 			[Parameter(Mandatory = $false,
-					   HelpMessage = 'Variable for skipping verbose output to the GUI.')]
-			[ValidateNotNullOrEmpty()]
+				HelpMessage = 'Variable for skipping verbose output to the GUI.')]
 			[boolean]$SkipGuiLog,
 			[Parameter(HelpMessage = 'Variable for skipping verbose output to the output window')]
 			[switch]$WriteOutput
@@ -13491,201 +13907,212 @@ AABJRU5ErkJgggs='))
 			[int]$Severity
 		)
 		
-		global:Write-LogEntry -Value "======== Errors(s) Occurred ========" -Severity $Severity
+		global:Write-LogEntry -Value "======== Error(s) Occurred ========" -Severity $Severity
 		global:Write-LogEntry -Value $Message -Severity $Severity
 		global:Write-LogEntry -Value " " -Severity $Severity
-		#$ProgressListBox.ForeColor = "Maroon"
-		$ErrorsOccurred.ForeColor = "Maroon"
-		$ErrorsOccurred.Text = "Yes"
-		$SelectionTabs.SelectedTab = $LogTab
+		if ($MainForm.Visible -eq $true) {
+			$ErrorsOccurred.ForeColor = "Maroon"
+			$ErrorsOccurred.Text = "Yes"
+			$SelectionTabs.SelectedTab = $LogTab
+		}
 	}
-	
 	
 	# OEM Links Master File
 	try {
-		$OEMXMLPath = (Join-Path $global:SettingsDirectory -ChildPath "OEMLinks.xml")
-		if ((Test-Path -Path $OEMXMLPath) -eq $false) {
-			global:Write-LogEntry -Value "OEM Links: Downloading OEMLinks XML" -Severity 1 -SkipGuiLog $true
-			(Invoke-WebRequest -Uri "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/OEMLinks.xml" -UseBasicParsing).Content | Out-File -FilePath $OEMXMLPath
+		global:Write-LogEntry -Value "======== OEM Source Check ========" -Severity 1 -SkipGuiLog $true
+		global:Write-LogEntry -Value "[DEBUG] - Testing path $global:SettingsDirectory " -Severity 1 -SkipGuiLog $true
+		$OEMXMLPath = Join-Path $global:SettingsDirectory -ChildPath "OEMLinks.xml"
+		global:Write-LogEntry -Value "[DEBUG] - Testing path $OEMXMLPath " -Severity 1 -SkipGuiLog $true
+		if ([boolean](Test-Path -Path $OEMXMLPath) -eq $false) {
+			global:Write-LogEntry -Value "- OEM Links: Downloading OEMLinks XML from $OEMLinksURL" -Severity 1 -SkipGuiLog $true
+			(Invoke-WebRequest -Uri "$OEMLinksURL" -UseBasicParsing).Content | Out-File -FilePath $OEMXMLPath
 			[xml]$OEMLinks = Get-Content -Path $OEMXMLPath
 		} else {
-			[version]$OEMCurrenVersion = ([XML]((Invoke-WebRequest -Uri "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/OEMLinks.xml" -UseBasicParsing).Content)).OEM.Version
+			[version]$OEMCurrenVersion = ([XML]((Invoke-WebRequest -Uri "$OEMLinksURL" -UseBasicParsing).Content)).OEM.Version
 			[version]$OEMDownloadedVersion = ([XML](Get-Content -Path $OEMXMLPath)).OEM.Version
+			global:Write-LogEntry -Value "- Comparing online to locally available version" -Severity 1 -SkipGuiLog $true
 			if ($OEMDownloadedVersion -lt $OEMCurrenVersion) {
-				global:Write-LogEntry -Value "OEM Links: Downloading updated OEMLinks XML ($OEMCurrenVersion)" -Severity 1 -SkipGuiLog $true
-				(Invoke-WebRequest -Uri "https://raw.githubusercontent.com/maurice-daly/DriverAutomationTool/master/Data/OEMLinks.xml" -UseBasicParsing).Content | Out-File -FilePath $OEMXMLPath -Force
+				global:Write-LogEntry -Value "- OEM Links: Downloading updated OEMLinks XML ($OEMCurrenVersion)" -Severity 1 -SkipGuiLog $true
+				(Invoke-WebRequest -Uri "$OEMLinksURL" -UseBasicParsing).Content | Out-File -FilePath $OEMXMLPath -Force
 			}
 		}
-		global:Write-LogEntry -Value "OEM Links: Reading OEMLinks XML" -Severity 1 -SkipGuiLog $true
+		global:Write-LogEntry -Value "- OEM Links: Reading OEMLinks XML from $OEMXMLPath" -Severity 1 -SkipGuiLog $true
 		[xml]$OEMLinks = Get-Content -Path $OEMXMLPath
+
+		# Set variables
+	
+		# // =================== DELL Variables ================ //
+		
+		if ($OEMLinks -gt $null) {
+			# Define Dell Download Sources
+			$DellDownloadList = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "DownloadList"
+			} | Select-Object -ExpandProperty URL
+			$DellDownloadBase = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "DownloadBase"
+			} | Select-Object -ExpandProperty URL
+			$DellDriverListURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "DriversList"
+			} | Select-Object -ExpandProperty URL
+			$DellBaseURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "BaseURL"
+			} | Select-Object -ExpandProperty URL
+			$Dell64BIOSUtil = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "BIOSUtility"
+			} | Select-Object -ExpandProperty URL
+			
+			# Define Dell Download Sources
+			$DellXMLCabinetSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "XMLCabinetSource"
+			} | Select-Object -ExpandProperty URL
+			$DellCatalogSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Dell"
+				}).Link | Where-Object {
+				$_.Type -eq "CatalogSource"
+			} | Select-Object -ExpandProperty URL
+			
+			# Define Dell Cabinet/XL Names and Paths
+			$DellCabFile = [string]($DellXMLCabinetSource | Split-Path -Leaf)
+			$DellCatalogFile = [string]($DellCatalogSource | Split-Path -Leaf)
+			$DellXMLFile = $DellCabFile.TrimEnd(".cab")
+			$DellXMLFile = $DellXMLFile + ".xml"
+			$DellCatalogXMLFile = $DellCatalogFile.TrimEnd(".cab") + ".xml"
+			$DellFlashExtracted = $false
+			
+			# Define Dell Global Variables
+			New-Variable -Name "DellCatalogXML" -Value $null -Scope Global -Force
+			New-Variable -Name "DellModelXML" -Value $null -Scope Global -Force
+			New-Variable -Name "DellModelCabFiles" -Value $null -Scope Global -Force
+			
+			# // =================== HP VARIABLES ================ //
+			
+			# Define HP Download Sources
+			$HPXMLCabinetSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "HP"
+				}).Link | Where-Object {
+				$_.Type -eq "XMLCabinetSource"
+			} | Select-Object -ExpandProperty URL
+			$HPSoftPaqSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "HP"
+				}).Link | Where-Object {
+				$_.Type -eq "SoftPaqSource"
+			} | Select-Object -ExpandProperty URL
+			$HPPlatFormList = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "HP"
+				}).Link | Where-Object {
+				$_.Type -eq "PlatFormList"
+			} | Select-Object -ExpandProperty URL
+			$HPSoftPaqCab = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "HP"
+				}).Link | Where-Object {
+				$_.Type -eq "SoftPaqCab"
+			} | Select-Object -ExpandProperty URL
+			
+			# Define HP Cabinet/XL Names and Paths
+			$HPCabFile = [string]($HPXMLCabinetSource | Split-Path -Leaf)
+			$HPXMLFile = $HPCabFile.TrimEnd(".cab")
+			$HPXMLFile = $HPXMLFile + ".xml"
+			$HPPlatformCabFile = [string]($HPPlatFormList | Split-Path -Leaf)
+			$HPPlatformXMLFile = $HPPlatformCabFile.TrimEnd(".cab") + ".xml"
+			$HPSoftPaqCabFile = [string]($HPSoftPaqCab | Split-Path -Leaf)
+			$HPSoftPaqXMLFile = $HPSoftPaqCabFile.Replace(".latest.cab", ".xml")
+			
+			# Define HP Global Variables
+			New-Variable -Name "HPModelSoftPaqs" -Value $null -Scope Global -Force
+			New-Variable -Name "HPModelXML" -Value $null -Scope Global -Force
+			New-Variable -Name "HPPlatformXML" -Value $null -Scope Global -Force
+			New-Variable -Name "HPSoftPaqXML" -Value $null -Scope Global -Force
+			New-Variable -Name "HPSoftPaqList" -Value $null -Scope Global -Force
+			
+			# HP Softpaq Downloads Hashtable
+			$global:HPSoftPaqDownloads = @{
+			}
+			
+			
+			# // =================== LENOVO VARIABLES ================ //
+			
+			# Define Lenovo Download Sources
+			$LenovoXMLSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Lenovo"
+				}).Link | Where-Object {
+				$_.Type -eq "XMLSource"
+			} | Select-Object -ExpandProperty URL
+			$LenovoBIOSBase = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Lenovo"
+				}).Link | Where-Object {
+				$_.Type -eq "BIOSBase"
+			} | Select-Object -ExpandProperty URL
+			$LenovoXMLCabFile = $LenovoXMLSource | Split-Path -Leaf
+			$LenovoXMLFile = [string]($LenovoXMLSource | Split-Path -Leaf)
+			#$LenovoBIOSBase = "https://download.lenovo.com/catalog/"
+			
+			# Define Lenovo Global Variables
+			New-Variable -Name "LenovoModelDrivers" -Value $null -Scope Global -Force
+			New-Variable -Name "LenovoModelXML" -Value $null -Scope Global -Force
+			New-Variable -Name "LenovoModelType" -Value $null -Scope Global -Force
+			New-Variable -Name "LenovoSystemSKU" -Value $null -Scope Global -Force
+			
+			# // =================== MICROSOFT VARIABLES ================ //
+			# Define Microsoft Download Sources
+			$MicrosoftJSONSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Microsoft"
+				}).Link | Where-Object {
+				$_.Type -eq "JSONSource"
+			} | Select-Object -ExpandProperty URL
+			$MicrosoftBaseURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Microsoft"
+				}).Link | Where-Object {
+				$_.Type -eq "BaseURL"
+			} | Select-Object -ExpandProperty URL
+			$MicrosoftSurfaceDriverSupportURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
+					$_.Name -match "Microsoft"
+				}).Link | Where-Object {
+				$_.Type -eq "SurfaceDriverSupportURL"
+			} | Select-Object -ExpandProperty URL
+			
+			# // =================== COMMON VARIABLES ================ //
+			# ArrayList to store models in
+			$DellProducts = New-Object -TypeName System.Collections.ArrayList
+			$DellKnownProducts = New-Object -TypeName System.Collections.ArrayList
+			$HPProducts = New-Object -TypeName System.Collections.ArrayList
+			$HPKnownProducts = New-Object -TypeName System.Collections.ArrayList
+			$LenovoProducts = New-Object -TypeName System.Collections.ArrayList
+			$LenovoKnownProducts = New-Object -TypeName System.Collections.ArrayList
+			$MicrosoftModels = New-Object -TypeName System.Collections.ArrayList
+			$MicrosoftKnownProducts = New-Object -TypeName System.Collections.ArrayList
+			$XMLSelectedModels = New-Object System.Collections.Generic.List[System.Object]
+			$XMLSelectedDPs = New-Object System.Collections.Generic.List[System.Object]
+			$XMLSelectedDPGs = New-Object System.Collections.Generic.List[System.Object]
+		} else {
+			Write-LogEntry -Value "[Fatal Error] - Unable to read OEM links XML" -Severity 3 -SkipGuiLog $false
+		}
+		$DriverAutomationSummaryLog = $(Join-Path -Path $global:LogDirectory -ChildPath "JobSummary.csv")
+		New-Variable -Name "PreviousDownload" -Value $null -Scope Global -Force
+		New-Variable -Name "SystemSKU" -Value $null -Scope Global -Force
+		
 	} catch {
-		global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
+		global:Write-ErrorOutput -Message "[XML Source Error] - $($_.Exception.Message)" -Severity 3
 	}
-	
-	# // =================== DELL Variables ================ //
-	
-	# Define Dell Download Sources
-	$DellDownloadList = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "DownloadList"
-	} | Select-Object -ExpandProperty URL
-	$DellDownloadBase = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "DownloadBase"
-	} | Select-Object -ExpandProperty URL
-	$DellDriverListURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "DriversList"
-	} | Select-Object -ExpandProperty URL
-	$DellBaseURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "BaseURL"
-	} | Select-Object -ExpandProperty URL
-	$Dell64BIOSUtil = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "BIOSUtility"
-	} | Select-Object -ExpandProperty URL
-	
-	# Define Dell Download Sources
-	$DellXMLCabinetSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "XMLCabinetSource"
-	} | Select-Object -ExpandProperty URL
-	$DellCatalogSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Dell"
-		}).Link | Where-Object {
-		$_.Type -eq "CatalogSource"
-	} | Select-Object -ExpandProperty URL
-	
-	# Define Dell Cabinet/XL Names and Paths
-	$DellCabFile = [string]($DellXMLCabinetSource | Split-Path -Leaf)
-	$DellCatalogFile = [string]($DellCatalogSource | Split-Path -Leaf)
-	$DellXMLFile = $DellCabFile.TrimEnd(".cab")
-	$DellXMLFile = $DellXMLFile + ".xml"
-	$DellCatalogXMLFile = $DellCatalogFile.TrimEnd(".cab") + ".xml"
-	$DellFlashExtracted = $false
-	
-	# Define Dell Global Variables
-	New-Variable -Name "DellCatalogXML" -Value $null -Scope Global
-	New-Variable -Name "DellModelXML" -Value $null -Scope Global
-	New-Variable -Name "DellModelCabFiles" -Value $null -Scope Global
-	
-	# // =================== HP VARIABLES ================ //
-	
-	# Define HP Download Sources
-	$HPXMLCabinetSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "HP"
-		}).Link | Where-Object {
-		$_.Type -eq "XMLCabinetSource"
-	} | Select-Object -ExpandProperty URL
-	$HPSoftPaqSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "HP"
-		}).Link | Where-Object {
-		$_.Type -eq "SoftPaqSource"
-	} | Select-Object -ExpandProperty URL
-	$HPPlatFormList = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "HP"
-		}).Link | Where-Object {
-		$_.Type -eq "PlatFormList"
-	} | Select-Object -ExpandProperty URL
-	$HPSoftPaqCab = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "HP"
-		}).Link | Where-Object {
-		$_.Type -eq "SoftPaqCab"
-	} | Select-Object -ExpandProperty URL
-	
-	# Define HP Cabinet/XL Names and Paths
-	$HPCabFile = [string]($HPXMLCabinetSource | Split-Path -Leaf)
-	$HPXMLFile = $HPCabFile.TrimEnd(".cab")
-	$HPXMLFile = $HPXMLFile + ".xml"
-	$HPPlatformCabFile = [string]($HPPlatFormList | Split-Path -Leaf)
-	$HPPlatformXMLFile = $HPPlatformCabFile.TrimEnd(".cab") + ".xml"
-	$HPSoftPaqCabFile = [string]($HPSoftPaqCab | Split-Path -Leaf)
-	$HPSoftPaqXMLFile = $HPSoftPaqCabFile.Replace(".latest.cab", ".xml")
-	
-	# Define HP Global Variables
-	New-Variable -Name "HPModelSoftPaqs" -Value $null -Scope Global
-	New-Variable -Name "HPModelXML" -Value $null -Scope Global
-	New-Variable -Name "HPPlatformXML" -Value $null -Scope Global
-	New-Variable -Name "HPSoftPaqXML" -Value $null -Scope Global
-	New-Variable -Name "HPSoftPaqList" -Value $null -Scope Global
-	
-	# HP Softpaq Downloads Hashtable
-	$global:HPSoftPaqDownloads = @{
-	}
-	
-	
-	# // =================== LENOVO VARIABLES ================ //
-	
-	# Define Lenovo Download Sources
-	$LenovoXMLSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Lenovo"
-		}).Link | Where-Object {
-		$_.Type -eq "XMLSource"
-	} | Select-Object -ExpandProperty URL
-	$LenovoBIOSBase = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Lenovo"
-		}).Link | Where-Object {
-		$_.Type -eq "BIOSBase"
-	} | Select-Object -ExpandProperty URL
-	$LenovoXMLCabFile = $LenovoXMLSource | Split-Path -Leaf
-	$LenovoXMLFile = [string]($LenovoXMLSource | Split-Path -Leaf)
-	#$LenovoBIOSBase = "https://download.lenovo.com/catalog/"
-	
-	# Define Lenovo Global Variables
-	New-Variable -Name "LenovoModelDrivers" -Value $null -Scope Global
-	New-Variable -Name "LenovoModelXML" -Value $null -Scope Global
-	New-Variable -Name "LenovoModelType" -Value $null -Scope Global
-	New-Variable -Name "LenovoSystemSKU" -Value $null -Scope Global
-	
-	# // =================== MICROSOFT VARIABLES ================ //
-	# Define Microsoft Download Sources
-	$MicrosoftJSONSource = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Microsoft"
-		}).Link | Where-Object {
-		$_.Type -eq "JSONSource"
-	} | Select-Object -ExpandProperty URL
-	$MicrosoftBaseURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Microsoft"
-		}).Link | Where-Object {
-		$_.Type -eq "BaseURL"
-	} | Select-Object -ExpandProperty URL
-	$MicrosoftSurfaceDriverSupportURL = ($OEMLinks.OEM.Manufacturer | Where-Object {
-			$_.Name -match "Microsoft"
-		}).Link | Where-Object {
-		$_.Type -eq "SurfaceDriverSupportURL"
-	} | Select-Object -ExpandProperty URL
-	
-	# // =================== COMMON VARIABLES ================ //
-	# ArrayList to store models in
-	$DellProducts = New-Object -TypeName System.Collections.ArrayList
-	$DellKnownProducts = New-Object -TypeName System.Collections.ArrayList
-	$HPProducts = New-Object -TypeName System.Collections.ArrayList
-	$HPKnownProducts = New-Object -TypeName System.Collections.ArrayList
-	$LenovoProducts = New-Object -TypeName System.Collections.ArrayList
-	$LenovoKnownProducts = New-Object -TypeName System.Collections.ArrayList
-	$MicrosoftModels = New-Object -TypeName System.Collections.ArrayList
-	$MicrosoftKnownProducts = New-Object -TypeName System.Collections.ArrayList
-	$XMLSelectedModels = New-Object System.Collections.Generic.List[System.Object]
-	$XMLSelectedDPs = New-Object System.Collections.Generic.List[System.Object]
-	$XMLSelectedDPGs = New-Object System.Collections.Generic.List[System.Object]
-	$DriverAutomationSummaryLog = $(Join-Path -Path $global:LogDirectory -ChildPath "JobSummary.csv")
-	New-Variable -Name "PreviousDownload" -Value $null -Scope Global
-	New-Variable -Name "SystemSKU" -Value $null -Scope Global
-	
+
 	# MDT PS Commandlets
 	$MDTPSCommandlets = "C:\Program Files\Microsoft Deployment Toolkit\bin\MicrosoftDeploymentToolkit.psd1"
 	
 	# MDT Deployment Share Array
 	$MDTDeploymentShareNames = New-Object System.Collections.Generic.List[System.Object]
 	$ExportMDTShareNames = New-Object System.Collections.Generic.List[System.Object]
-	New-Variable -Name "MDTValidation" -Value $null -Scope Global
+	New-Variable -Name "MDTValidation" -Value $null -Scope Global -Force
 	
 	# Establish Registry Settings
 	$global:RegistryPath = "HKLM:\SOFTWARE\MSEndpointMgr\DriverAutomationTool"
@@ -13701,7 +14128,7 @@ AABJRU5ErkJgggs='))
 		
 		if ($ModuleName -in $AvailableModules.Name) {
 			Write-LogEntry -Value "Importing modile $ModuleName.." -SkipGuiLog $true -Severity 1
-			Import-Module -Name $ModuleName
+			Import-Module -Name $ModuleName -Verbose:$false
 		} else {
 			Write-LogEntry -Value "Unable to import/find $ModuleName. Please install the required module." -Severity 2
 		}
@@ -13836,20 +14263,19 @@ AABJRU5ErkJgggs='))
 			$global:VendorBIOSFolder = ($SiteCode + ":" + "\Package\" + $CustPackagePath.TrimEnd("\"))
 			$global:VendorDriverFolder = ($SiteCode + ":" + "\Package\" + $CustPackagePath.TrimEnd("\"))
 		} else {
-			if ((Test-Path -Path ($SiteCode + ":" + "\Package" + "\BIOS Packages")) -eq $false) {
-				New-Item -Path ($SiteCode + ":" + "\Package" + "\BIOS Packages")
+			foreach ($Path in ($Script:FallbackDriverFolder, $Script:ConfigMgrPackageProdBIOSFolderName, $Script:ConfigMgrPackageTestBIOSFolderName, $Script:ConfigMgrPackageProdDriverFolderName, $Script:ConfigMgrPackageTestDriverFolderName)) {
+				$Splited = $Path.Split('\')
+				$PartialPath = "${SiteCode}:\Package"
+				foreach ($Part in $Splited) {
+					$PartialPath = "$PartialPath\$Part" -replace '\\+','\'
+					if ((Test-Path -Path $PartialPath) -eq $false) {
+						$null = New-Item -Path $PartialPath -Force
+						global:Write-LogEntry -Value "- Created folder [$PartialPath]" -Severity 1
+					}
+				}
 			}
-			if ((Test-Path -Path ($SiteCode + ":" + "\Package" + "\BIOS Packages" + "\$Make")) -eq $false) {
-				New-Item -Path ($SiteCode + ":" + "\Package" + "\BIOS Packages" + "\$Make")
-			}
-			if ((Test-Path -Path ($SiteCode + ":" + "\Package" + "\Driver Packages")) -eq $false) {
-				New-Item -Path ($SiteCode + ":" + "\Package" + "\Driver Packages")
-			}
-			if ((Test-Path -Path ($SiteCode + ":" + "\Package" + "\Driver Packages" + "\$Make")) -eq $false) {
-				New-Item -Path ($SiteCode + ":" + "\Package" + "\Driver Packages" + "\$Make")
-			}
-			$global:VendorBIOSFolder = ($SiteCode + ":" + "\Package" + "\BIOS Packages" + "\$Make")
-			$global:VendorDriverFolder = ($SiteCode + ":" + "\Package" + "\Driver Packages" + "\$Make")
+			$global:VendorBIOSFolder = "${SiteCode}:\Package\$Script:ConfigMgrPackageTestBIOSFolderName"
+			$global:VendorDriverFolder = "${SiteCode}:\Package\$Script:ConfigMgrPackageTestDriverFolderName"
 			global:Write-LogEntry -Value "- Using Configuration Manager console BIOS package folder - $global:VendorBIOSFolder" -Severity 1
 			global:Write-LogEntry -Value "- Using Configuration Manager console Driver package folder - $global:VendorDriverFolder" -Severity 1
 		}
@@ -13950,10 +14376,13 @@ AABJRU5ErkJgggs='))
 			} else {
 				$QueryKnownModels = $false
 			}
-			
-			if ($HPCheckBox.Checked -eq $true) {
-				$HPProducts.Clear()
+			global:Write-LogEntry -Value "[DEBUG] - HP Checked box value is $($HPCheckBox.Checked) " -Severity 1
+			if ([boolean]($HPCheckBox.Checked) -eq $true) {
+				if ($HPProducts -gt $null) {
+					$HPProducts.Clear()
+				}
 				$HPSoftpaqDataGrid.ClearSelection()
+				global:Write-LogEntry -Value "[DEBUG] - Testing path to $global:TempDirectory with file $HPCabFile" -Severity 1
 				if ((Test-Path -Path $(Join-Path -Path $global:TempDirectory -ChildPath $HPCabFile)) -eq $false) {
 					global:Write-LogEntry -Value "======== Downloading HP Product List ========" -Severity 1
 					# Download HP Model Cabinet File
@@ -13965,12 +14394,16 @@ AABJRU5ErkJgggs='))
 						} else {
 							Start-BitsTransfer -Source $HPXMLCabinetSource -Destination $global:TempDirectory @global:BitsOptions
 						}
-						if ((Test-Path -Path $(Join-Path -Path $global:TempDirectory -ChildPath $HPXMLFile)) -eq $false) {
-							# Expand Cabinet File
-							global:Write-LogEntry -Value "- Expanding HP driver pack cabinet file: $HPXMLFile" -Severity 1
-							$XMLDownloadStatus.Text = "Expanding HP cabinet file"
-							Expand "$global:TempDirectory\$HPCabFile" -F:* "$global:TempDirectory" -R | Out-Null
-						}
+					} catch {
+						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
+					}
+				}
+				if ((Test-Path -Path $(Join-Path -Path $global:TempDirectory -ChildPath $HPXMLFile)) -eq $false) {
+					try {
+						# Expand Cabinet File
+						global:Write-LogEntry -Value "- Expanding HP driver pack cabinet file: $HPXMLFile" -Severity 1
+						$XMLDownloadStatus.Text = "Expanding HP cabinet file"
+						Expand "$global:TempDirectory\$HPCabFile" -F:* "$global:TempDirectory" -R | Out-Null
 					} catch {
 						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 					}
@@ -13979,7 +14412,7 @@ AABJRU5ErkJgggs='))
 				# Read XML File
 				if ($global:HPModelSoftPaqs -eq $null) {
 					$XMLDownloadStatus.Text = "Reading HP XML file"
-					global:Write-LogEntry -Value "- Reading driver pack XML file - $global:TempDirectory\$HPXMLFile" -Severity 1
+					global:Write-LogEntry -Value "- Reading HP driver pack XML file - $global:TempDirectory\$HPXMLFile" -Severity 1
 					[xml]$global:HPModelXML = Get-Content -Path $(Join-Path -Path $global:TempDirectory -ChildPath $HPXMLFile) -Raw
 					# Set XML Object
 					$global:HPModelXML.GetType().FullName
@@ -13999,13 +14432,17 @@ AABJRU5ErkJgggs='))
 								Start-BitsTransfer -Source $HPSoftPaqCab -Destination $global:TempDirectory @global:BitsOptions
 							}
 						}
-						if ((Test-Path -Path $(Join-Path $global:TempDirectory -ChildPath $HPSoftPaqXMLFile)) -eq $false) {
-							# Expand Cabinet File
-							global:Write-LogEntry -Value "- Expanding HP softpaq cabinet file: $HPSoftPaqCabFile" -Severity 1
-							Expand "$global:TempDirectory\$HPSoftPaqCabFile" -F:"*.XML" "$global:TempDirectory" -R | Out-Null
-							$XMLDownloadStatus.Text = "Expanding HP Softpaq cabinet file"
-							Start-Sleep -Seconds 5
-						}
+					} catch {
+						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
+					}
+				}
+				if ((Test-Path -Path $(Join-Path $global:TempDirectory -ChildPath $HPSoftPaqXMLFile)) -eq $false) {
+					try {
+						# Expand Cabinet File
+						global:Write-LogEntry -Value "- Expanding HP softpaq cabinet file: $HPSoftPaqCabFile" -Severity 1
+						Expand "$global:TempDirectory\$HPSoftPaqCabFile" -F:"*.XML" "$global:TempDirectory" -R | Out-Null
+						$XMLDownloadStatus.Text = "Expanding HP Softpaq cabinet file"
+						Start-Sleep -Seconds 5
 					} catch {
 						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 					}
@@ -14014,9 +14451,7 @@ AABJRU5ErkJgggs='))
 				# Read SoftPaq XML File
 				if ((Test-Path -Path $(Join-Path $global:TempDirectory -ChildPath $HPSoftPaqXMLFile)) -eq $true) {
 					try {
-						
 						if ([string]::IsNullOrEmpty($global:HPSoftPaqXML)) {
-							
 							$XMLDownloadStatus.Text = "Reading HP SoftPaq XML"
 							global:Write-LogEntry -Value "- Reading softpaq XML file - $global:TempDirectory\$HPSoftPaqXMLFile" -Severity 1
 							[xml]$global:HPSoftPaqXML = Get-Content -Path $(Join-Path -Path $global:TempDirectory -ChildPath $HPSoftPaqXMLFile) -Raw
@@ -14147,9 +14582,11 @@ AABJRU5ErkJgggs='))
 				$RefreshSoftPaqSelection.Enabled = $false
 				$SelectAllSoftPaqs.Enabled = $false
 			}
-			if ($DellCheckBox.Checked -eq $true) {
-				$DellProducts.Clear()
-				
+			if ([boolean]($DellCheckBox.Checked) -eq $true) {
+				if ($DellProducts -gt $null) {
+					$DellProducts.Clear()
+				}
+				global:Write-LogEntry -Value "[DEBUG] - Checking if $global:TempDirectory exists with Dell cab $DellCabFile contained within" -Severity 1
 				if ((Test-Path -Path $global:TempDirectory\$DellCabFile) -eq $false) {
 					$XMLDownloadStatus.Text = "Downloading Dell cabinet file"
 					global:Write-LogEntry -Value "- Downloading Dell product cabinet file from $DellXMLCabinetSource" -Severity 1
@@ -14160,19 +14597,23 @@ AABJRU5ErkJgggs='))
 						} else {
 							Start-BitsTransfer -Source $DellXMLCabinetSource -Destination $global:TempDirectory @global:BitsOptions
 						}
-						if ((Test-Path -Path $global:TempDirectory\$DellXMLFile) -eq $false) {
-							# Expand Cabinet File
-							global:Write-LogEntry -Value "- Expanding Dell driver pack cabinet file: $DellXMLFile" -Severity 1
-							$XMLDownloadStatus.Text = "Reading Dell XML file"
-							Expand "$global:TempDirectory\$DellCabFile" -F:* "$global:TempDirectory" -R | Out-Null
-						}
+					} catch {
+						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
+					}
+				}
+				if ((Test-Path -Path $global:TempDirectory\$DellXMLFile) -eq $false) {
+					try {
+						# Expand Cabinet File
+						global:Write-LogEntry -Value "- Expanding Dell driver pack cabinet file: $DellXMLFile" -Severity 1
+						$XMLDownloadStatus.Text = "Reading Dell XML file"
+						Expand "$global:TempDirectory\$DellCabFile" -F:* "$global:TempDirectory" -R | Out-Null
 					} catch {
 						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 					}
 				}
 				if ($global:DellModelXML -eq $null) {
 					# Read XML File
-					global:Write-LogEntry -Value "- Reading driver pack XML file - $global:TempDirectory\$DellXMLFile" -Severity 1
+					global:Write-LogEntry -Value "- Reading Dell driver pack XML file - $global:TempDirectory\$DellXMLFile" -Severity 1
 					[xml]$global:DellModelXML = Get-Content -Path (Join-Path -Path $global:TempDirectory -ChildPath $DellXMLFile) -Raw
 					# Set XML Object
 					$global:DellModelXML.GetType().FullName
@@ -14216,7 +14657,11 @@ AABJRU5ErkJgggs='))
 				$DellProducts = $DellProducts | Sort-Object
 				if ($DellModels -ne $null) {
 					foreach ($DellModel in ($DellModels | Sort-Object SystemName)) {
-						$MakeModelDataGrid.Rows.Add($false, "Dell", $(([string]($DellModel | Select-Object -ExpandProperty SystemName -Unique))), $OSComboBox.Text, $ArchitectureComboxBox.Text, $null, $null, $([string]($DellModel | Select-Object -ExpandProperty SystemID -Unique)))
+                        [String[]]$ItemSystemName = ($DellModel | Select-Object -ExpandProperty SystemName -Unique) -split '/'
+                        [String[]]$ItemSystemID = $DellModel | Select-Object -ExpandProperty SystemID -Unique
+                        foreach ($SName in $ItemSystemName) {
+                            $MakeModelDataGrid.Rows.Add($false, "Dell", $SName, $OSComboBox.Text, $ArchitectureComboxBox.Text, $null, $null, $([string]($ItemSystemID)))
+                        }
 					}
 				}
 				# Add Known Dell Models
@@ -14354,7 +14799,7 @@ AABJRU5ErkJgggs='))
 				$MicrosoftKnownProducts.Clear()
 				$OSBuild = $($OSComboBox.Text).TrimStart("Windows 10 ")
 				try {
-					global:Write-LogEntry -Value "- Reading Microsoft JSON Web content from $MicrosoftJSONSource" -Severity 1
+					global:Write-LogEntry -Value "- Reading Microsoft JSON Web content from $script:MicrosoftJSONSource" -Severity 1
 					$XMLDownloadStatus.Text = "Reading Microsoft JSON URL Source"
 					if ($global:ProxySettingsSet -eq $true) {
 						$MicrosoftJsonDetails = Invoke-WebRequest -Uri $MicrosoftJSONSource @global:InvokeProxyOptions -TimeoutSec 5
@@ -14383,7 +14828,8 @@ AABJRU5ErkJgggs='))
 					}
 				}
 				
-				$OSBuild = ($WindowsBuildHashTable.Item("$OSBuild")).Split(".")[2]
+				Try {$OSBuild = ($WindowsBuildHashTable["$OSBuild"]).Split(".")[2]}
+				Catch {$OSBuild = ''}
 				global:Write-LogEntry -Value "- Filtering models based on $OSSelected build $OSBuild" -Severity 1
 				
 				if (-not ([string]::IsNullOrEmpty($OSSelected))) {
@@ -14639,28 +15085,46 @@ AABJRU5ErkJgggs='))
 			[string]$ImportInto
 			
 		)
+
+		$Params = @{ PackageId = $PackageId }
+		If ($null -eq (Get-CMPackage -Fast -Id $PackageID)) {
+			If ($null -eq (Get-CMDriverPackage -Fast -Id $PackageID)) {
+				global:Write-LogEntry -Value "- $($Product): Cannot distribute package '$PackageId' because it does not exists" -Severity 2
+				Return
+			}
+			$Params = @{ DriverPackageID = $PackageId }
+		}
+		$Params.ErrorAction = 'Stop'
+
 		# Distribute Content - Selected Distribution Points
 		for ($Row = 0; $Row -lt $DPGridView.RowCount; $Row++) {
 			if ($DPGridView.Rows[$Row].Cells[0].Value -eq $true) {
-				if ($ImportInto -match "Standard") {
-					Start-CMContentDistribution -PackageID $PackageID -DistributionPointName $($DPGridView.Rows[$Row].Cells[1].Value)
+				$Params.DistributionPointName = $($DPGridView.Rows[$Row].Cells[1].Value)
+				$Message = "Distributing Package $PackageID to Distribution Point - $($Params.DistributionPointName) "
+				Try {
+					Start-CMContentDistribution @Params
+					global:Write-LogEntry -Value "- $($Product): $Message" -Severity 1
 				}
-				if ($ImportInto -match "Driver") {
-					Start-CMContentDistribution -DriverPackageID $PackageID -DistributionPointName $($DPGridView.Rows[$Row].Cells[1].Value)
+				Catch {
+					global:Write-LogEntry -Value "- $($Product): Failed $Message : $($_.Exception.Message) " -Severity 3
 				}
-				global:Write-LogEntry -Value "- $($Product): Distributing Package $PackageID to Distribution Point - $($DPGridView.Rows[$Row].Cells[1].Value) " -Severity 1
 			}
 		}
+
+		$Params.Remove('DistributionPointName')
+
 		# Distribute Content - Selected Distribution Point Groups
 		for ($Row = 0; $Row -lt $DPGGridView.RowCount; $Row++) {
 			if ($DPGGridView.Rows[$Row].Cells[0].Value -eq $true) {
-				if ($ImportInto -match "Standard") {
-					Start-CMContentDistribution -PackageID $PackageID -DistributionPointGroupName $($DPGGridView.Rows[$Row].Cells[1].Value)
+				$Params.DistributionPointGroupName = $($DPGGridView.Rows[$Row].Cells[1].Value)
+				$Message = "Distributing Package $PackageID to Distribution Point Group - $($Params.DistributionPointGroupName) "
+				Try {
+					Start-CMContentDistribution @Params
+					global:Write-LogEntry -Value "- $($Product): $Message" -Severity 1
 				}
-				if ($ImportInto -match "Driver") {
-					Start-CMContentDistribution -DriverPackageID $PackageID -DistributionPointGroupName $($DPGGridView.Rows[$Row].Cells[1].Value)
+				Catch {
+					global:Write-LogEntry -Value "- $($Product): Failed $Message : $($_.Exception.Message) " -Severity 3
 				}
-				global:Write-LogEntry -Value "- $($Product): Distributing Package $PackageID to Distribution Point Group - $($DPGGridView.Rows[$Row].Cells[1].Value) " -Severity 1
 			}
 		}
 	}
@@ -14681,7 +15145,7 @@ AABJRU5ErkJgggs='))
 						[string]$ConfigMgrDiscovery = (Test-WSMan -ComputerName $SiteServer -ErrorAction SilentlyContinue).wsmid
 					}
 				}
-				global:Write-LogEntry -Value "WinRM connection established" -Severity 1
+				global:Write-LogEntry -Value "- WinRM connection established" -Severity 1
 			} catch [System.Exception]{
 				global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 				if ([string]::IsNullOrEmpty($ConfigMgrDiscovery)) {
@@ -14707,7 +15171,24 @@ AABJRU5ErkJgggs='))
 						if ($env:SMS_ADMIN_UI_PATH -ne $null) {
 							$ModuleName = (Get-Item $env:SMS_ADMIN_UI_PATH | Split-Path -Parent) + "\ConfigurationManager.psd1"
 							global:Write-LogEntry -Value "- Loading ConfigMgr PowerShell module" -Severity 1
-							Import-Module $ModuleName
+							Import-Module $ModuleName -Verbose:$false
+                            If ($null -eq ($PSDrive = Get-PSDrive -Name "$Global:SiteCode" -PSProvider 'CMSite' -ErrorAction Ignore)) {
+                                global:Write-LogEntry -Value "Could not find [$Global:SiteCode] PSDrive" -Severity 2
+                                Try {
+                                    $PSDrive = New-PSDrive -Name $Global:SiteCode -PSProvider CMSite -Root $SiteServer -Verbose -ErrorAction Stop
+                                    global:Write-LogEntry -Value "Created [$Global:SiteCode] PSDrive" -Severity 1
+                                }
+                                Catch {
+                                    global:Write-LogEntry -Value "Could not create [$Global:SiteCode] PSDrive : $($_.Exception.Message)" -Severity 3
+                                }
+                            }
+                            Else {
+                                global:Write-LogEntry -Value "Found [$Global:SiteCode] PSDrive" -Severity 1
+                            }
+
+                            If ("$($PSDrive.SiteCode)" -eq '') { 
+                                global:Write-LogEntry -Value 'Empty SiteCode returned from PSDrive' -Severity 3
+                            }
 							$global:ConfigMgrValidation = $true
 							Get-DPOptions
 							$CleanUnusedCheckBox.Enabled = $true
@@ -14840,6 +15321,18 @@ AABJRU5ErkJgggs='))
 			if ($global:SkuValue -ne $null) {
 				# Windows Build Driver Switch
 				switch -Wildcard ($OS) {
+					"*25H2"	{
+						$OS = "10.0.2009"
+					}
+					"*24H2"	{
+						$OS = "10.0.2009"
+					}
+					"*23H2"	{
+						$OS = "10.0.2009"
+					}
+					"*22H2"	{
+						$OS = "10.0.2009"
+					}
 					"*21H2"	{
 						$OS = "10.0.2009"
 					}
@@ -15241,66 +15734,62 @@ AABJRU5ErkJgggs='))
 			global:Write-LogEntry -Value "- BitsTransfer: Checking BITS background job" -Severity 1 -SkipGuiLog $true
 			
 			$BitsIssueCount = 0
-			$BitsJob = Get-BitsTransfer | Where-Object {
-				$_.DisplayName -match "$BitsJobName"
-			}
-			global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJob).JobState)`"" -Severity 1 -SkipGuiLog $true
-			while (($BitsJob).JobState -eq "Connecting") {
-				global:Write-LogEntry -Value "- BitsTransfer: Establishing connection to $DownloadSource" -Severity 1
-				Start-Sleep -seconds 5
-			}
-			if (($BitsJob).JobState -eq "Transferring") {
-				$global:BitsJobByteSize = $($BitsJob.BytesTotal)
-				global:Write-LogEntry -Value "- BitTransfer: File size - $global:BitsJobByteSize" -Severity 1 -SkipGuiLog $true
-				if (-not ([string]::IsNullOrEmpty($global:BitsJobByteSize))) {
-					$FileSize.text = [System.Math]::Round($($global:BitsJobByteSize/1MB), 2)
-				}
-			}
-			while (($BitsJob).JobState -eq "Transferring") {
-				$BitsJob = Get-BitsTransfer | Where-Object {
-					$_.DisplayName -match "$BitsJobName"
-				}
-				global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJob).JobState)`"" -Severity 1 -SkipGuiLog $true
-				if ($BitsJob.BytesTotal -ne $null) {
-					$global:BitsJobByteSize = $($BitsJob.BytesTotal)
-					$PercentComplete = [int](($BitsJob.BytesTransferred * 100)/$BitsJob.BytesTotal);
-					if ($PercentComplete -lt 50) {
-						global:Write-LogEntry -Value "- BitsTransfer: Downloaded $([System.Math]::Round(((($BitsJob).BytesTransferred)/ 1MB), 2)) MB of $([System.Math]::Round(((($BitsJob).BytesTotal)/ 1MB), 2)) MB ($PercentComplete%). Next update in 30 seconds." -Severity 1
-						Start-Sleep -seconds 30
-					} elseif ($PercentComplete -gt 50) {
-						global:Write-LogEntry -Value "- BitsTransfer: Downloaded $([System.Math]::Round(((($BitsJob).BytesTransferred)/ 1MB), 2)) MB of $([System.Math]::Round(((($BitsJob).BytesTotal)/ 1MB), 2)) MB ($PercentComplete%). Next update in 10 seconds." -Severity 1
-						Start-Sleep -seconds 10
-					} elseif ($PercentComplete -gt 75) {
-						global:Write-LogEntry -Value "- BitsTransfer: Downloaded $([System.Math]::Round(((($BitsJob).BytesTransferred)/ 1MB), 2)) MB of $([System.Math]::Round(((($BitsJob).BytesTotal)/ 1MB), 2)) MB ($PercentComplete%). Next update in 5 seconds." -Severity 1
-						Start-Sleep -seconds 5
-					}
-				} else {
-					global:Write-LogEntry -Value "- BitsTransfer: Download issues detected. Cancelling download process" -Severity 2
-					Get-BitsTransfer | Where-Object {
-						$_.DisplayName -eq "$Model-DriverDownload"
-					} | Remove-BitsTransfer
-				}
-			}
-			
-			if (($BitsJob).JobState -match "Transient") {
-				while ($BitsIssueCount -lt 5 -and ($BitsJob).JobState -match "Transient") {
-					$BitsIssueCount++
-					global:Write-LogEntry -Value "- [Warning] - Transient issues occurred downloading the file. Attempting to resume $BitsIssueCount/5" -Severity 1
-					Get-BitsTransfer -Name "$BitsJobName" | Resume-BitsTransfer -Asynchronous
-					Start-Sleep -Seconds 5
-					$BitsJob = Get-BitsTransfer -Name "$BitsJobName"
-					global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJob).JobState)`"" -Severity 1 -SkipGuiLog $true
-					if (($BitsJob).JobState -eq "Transferring") {
-						global:Write-LogEntry -Value "- BitsTransfer - Resumed successfully" -Severity 1
-					}
-				}
-				
-				if ($BitsIssueCount -eq 5) {
-					global:Write-LogEntry -Value "- BitsTransfer - Suspending failed $BitsJobName job" -Severity 1 -SkipGuiLog $true
-					Get-BitsTransfer -Name "$BitsJobName" | Suspend-BitsTransfer
-					Start-Sleep -Seconds 1
-				}
-			}
+			$BitsJobList = Get-BitsTransfer | Where-Object -Property DisplayName -match "$BitsJobName"
+
+            global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJobList).JobState -join ', ')`"" -Severity 1 -SkipGuiLog $true
+            while (($BitsJobList).JobState -contains "Connecting") {
+                global:Write-LogEntry -Value "- BitsTransfer: Establishing connection to $DownloadSource" -Severity 1
+                Start-Sleep -seconds 5
+            }
+            if (($BitsJobList).JobState -contains "Transferring") {
+                foreach ($BitsJob in $BitsJobList) {
+                    $global:BitsJobByteSize = $($BitsJob.BytesTotal)
+                    global:Write-LogEntry -Value "- BitTransfer: File size - $global:BitsJobByteSize" -Severity 1 -SkipGuiLog $true
+                    if (-not ([string]::IsNullOrEmpty($global:BitsJobByteSize))) {
+                        $FileSize.text = [System.Math]::Round($($global:BitsJobByteSize/1MB), 2)
+                    }
+                }
+            }
+            while (($BitsJobList).JobState -contains "Transferring") {
+                $BitsJobList = Get-BitsTransfer | Where-Object -Property DisplayName -match "$BitsJobName"
+                Foreach ($BitsJob in $BitsJobList) {
+                    global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJob).JobState)`"" -Severity 1 -SkipGuiLog $true
+                    if ($null -ne $BitsJob.BytesTotal) {
+                        $global:BitsJobByteSize = $($BitsJob.BytesTotal)
+                        $PercentComplete = [int](($BitsJob.BytesTransferred * 100)/$BitsJob.BytesTotal);
+                        Switch ($PercentComplete) {
+                            {$_ -ge 75} {$Seconds = 5; break}
+                            {$_ -ge 50} {$Seconds = 10; break}
+                            {$_ -lt 50} {$Seconds = 30; break}
+                        }
+                        global:Write-LogEntry -Value "- BitsTransfer: Downloaded $([System.Math]::Round(((($BitsJob).BytesTransferred)/ 1MB), 2)) MB of $([System.Math]::Round(((($BitsJob).BytesTotal)/ 1MB), 2)) MB ($PercentComplete%). Next update in $Seconds seconds." -Severity 1
+                        Start-Sleep -seconds $Seconds
+                    } else {
+                        global:Write-LogEntry -Value "- BitsTransfer: Download issues detected. Cancelling download process" -Severity 2
+                        Get-BitsTransfer | Where-Object -Property DisplayName -eq "$Model-DriverDownload" | Remove-BitsTransfer
+                    }
+                }
+            }
+            
+            if (($BitsJobList).JobState -match "Transient") {
+                while ($BitsIssueCount -lt 5 -and ($BitsJobList).JobState -match "Transient") {
+                    $BitsIssueCount++
+                    global:Write-LogEntry -Value "- [Warning] - Transient issues occurred downloading the file. Attempting to resume $BitsIssueCount/5" -Severity 1
+                    Get-BitsTransfer -Name "$BitsJobName" | Resume-BitsTransfer -Asynchronous
+                    Start-Sleep -Seconds 5
+                    $BitsJobList = Get-BitsTransfer -Name "$BitsJobName"
+                    global:Write-LogEntry -Value "- BitTransfer: Job state is `"$(($BitsJobList).JobState -join ', ')`"" -Severity 1 -SkipGuiLog $true
+                    if (($BitsJobList).JobState -eq "Transferring") {
+                        global:Write-LogEntry -Value "- BitsTransfer - Resumed successfully" -Severity 1
+                    }
+                }
+                
+                if ($BitsIssueCount -eq 5) {
+                    global:Write-LogEntry -Value "- BitsTransfer - Suspending failed $BitsJobName job" -Severity 1 -SkipGuiLog $true
+                    Get-BitsTransfer -Name "$BitsJobName" | Suspend-BitsTransfer
+                    Start-Sleep -Seconds 1
+                }
+            }
 		} catch {
 			global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 		}
@@ -15403,7 +15892,11 @@ AABJRU5ErkJgggs='))
 		# Export Proxy Server Settings
 		$xmlWriter.WriteStartElement('ProxySettings')
 		$xmlWriter.WriteElementString('UseProxy', $UseProxyServerCheckbox.Checked)
+		#$xmlWriter.WriteElementString('UseProxyCredentials', $true)
 		$xmlWriter.WriteElementString('Proxy', $ProxyServerInput.Text)
+		If ("$($ProxyUserInput.Text)" -ne '') {
+			$xmlWriter.WriteElementString('ProxyUserName', $ProxyUserInput.Text)
+		}
 		$xmlWriter.WriteEndElement()
 		
 		# Export Options Settings
@@ -15481,7 +15974,7 @@ AABJRU5ErkJgggs='))
 			global:Write-LogEntry -Value "- Setting Storage Locations" -Severity 1
 			$PackagePathTextBox.Text = $global:DATSettingsXML.Settings.StorageSettings.Package
 			$DownloadPathTextBox.Text = $global:DATSettingsXML.Settings.StorageSettings.Download
-			
+
 			# // Manufacturer Selections
 			global:Write-LogEntry -Value "- Setting Manufacturer Selections" -Severity 1
 			if ($global:DATSettingsXML.Settings.Manufacturer.Dell -eq "True") {
@@ -15541,8 +16034,37 @@ AABJRU5ErkJgggs='))
 			if ($global:DATSettingsXML.Settings.ProxySettings.UseProxy -eq "True") {
 				global:Write-LogEntry -Value "- Enabling proxy server options" -Severity 1
 				$UseProxyServerCheckbox.Checked = $true
-				global:Write-LogEntry -Value "- Setting proxy server address to $($global:DATSettingsXML.Settings.ProxySetting.Proxy)" -Severity 1
-				$ProxyServerInput.Text = $global:DATSettingsXML.Settings.ProxySettings.Proxy
+				$ProxyURL = $global:DATSettingsXML.Settings.ProxySettings.Proxy
+				global:Write-LogEntry -Value "- Setting proxy server address to $ProxyURL" -Severity 1
+				$ProxyServerInput.Text = $ProxyURL
+<# 				$UseProxyCredentials = $global:DATSettingsXML.Settings.ProxySettings.UseProxyCredentials
+				If ($UseProxyCredentials -eq 'True') { #>
+					$ProxyUserName = "$env:USERDOMAIN\$env:USERNAME"
+					If ("$($global:DATSettingsXML.Settings.ProxySettings.ProxyUserName)" -ne '') {
+						$ProxyUserName = $global:DATSettingsXML.Settings.ProxySettings.ProxyUserName
+					}
+					$ProxyUserInput.Text = $ProxyUserName
+					$ProxyCredFile = "$env:temp\DriverAutomationTool-$($ProxyUserName -replace '\\+','_').xml"
+	
+					If (! (Test-Path -Path $ProxyCredFile)) {
+						while ("$($ProxyPswdInput.Text)" -eq '') {
+							Get-Credential -Message "Enter credentials for proxy '$ProxyURL'" -UserName $ProxyUserName |
+								ForEach-Object {
+									$ProxyUserInput.Text = $Global:ProxyUserName = $_.UserName
+									Confirm-ProxyAccess -ProxyServer $ProxyServerInput.Text -UserName $ProxyUserInput.Text -Password $_.GetNetworkCredential().Password -URL $Script:ConfirmProxyAccessUrl
+									If ($global:ProxySettingsSet -eq $true) {
+										$ProxyPswdInput.Text = $_.GetNetworkCredential().Password
+										$_ | Export-Clixml -Path $ProxyCredFile -Force
+									}
+								}
+						}
+					}
+					Else {
+						$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path $ProxyCredFile).Password)
+						$ProxyPswdInput.Text = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+						[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+					}
+				#}
 			}
 			
 			# Import MDT Settings
@@ -15878,45 +16400,98 @@ AABJRU5ErkJgggs='))
 							global:Write-LogEntry -Value "- $($Product): Creating category $DriverCategoryName" -Severity 1
 							$DriverCategory = New-CMCategory -CategoryType DriverCategories -name $DriverCategoryName
 						}
-						
+
+                        $CMDriverPackageFolder = ("${SiteCode}:$Script:ConfigMgrPackageTestDriverFolderName\$Make")
+                        if ((Test-Path -Path $CMDriverPackageFolder) -eq $false) {
+				            New-Item -Path $CMDriverPackageFolder
+			            }
+
 						global:Write-LogEntry -Value "- $($Product): Creating driver package for $Make $Model (Version $DriverRevision)" -Severity 1
 						global:Write-LogEntry -Value "- $($Product): Driver package name is $CMDriverPackage" -Severity 1
 						global:Write-LogEntry -Value "- $($Product): Path to drivers is $DriverPackageDest" -Severity 1
 						global:Write-LogEntry -Value "- $($Product): Creating driver package" -Severity 1
-						New-CMDriverPackage -Name $CMDriverPackage -Path "$DriverPackageDest"
-						global:Write-LogEntry -Value "- $($Product): New driver package name: $CMDriverPackage | Path $DriverPackageDest" -Severity 1
-						Set-CMDriverPackage -Name $CMDriverPackage -Version $DriverRevision
-						# Check For Driver Package
-						$ConfigMgrDriverPackage = Get-CMDriverPackage -Fast -Name $CMDriverPackage | Select-Object PackageID, Version | Where-Object {
-							$_.Version -eq $DriverRevision
+						Foreach ($DrvPackage in (Get-CMDriverPackage -Fast -Name $CMDriverPackage)) {
+							If (($DrvPackage.Version -eq $DriverRevision) -or ($DrvPackage.PkgSourcePath -eq $DriverPackageDest)) {
+								$CMDriverPackageObject = $DrvPackage
+							}
+							ElseIf ($DrvPackage.Name -notlike "*- $($DrvPackage.Version)") {
+								Set-CMDriverPackage -Id $DrvPackage.PackageID -NewName "$($DrvPackage.Name) - $($DrvPackage.Version)"
+								global:Write-LogEntry -Value "- $($Product): Renaming existing driver package '$CMDriverPackage' to '$($DrvPackage.Name) - $($DrvPackage.Version)' | ID $($DrvPackage.PackageID) | Path $($DrvPackage.PkgSourcePath)" -Severity 1
+							}
 						}
 						
+                        If ($null -ne $CMDriverPackageObject) {
+                            global:Write-LogEntry -Value "- $($Product): Existing driver package name: $CMDriverPackage | ID $($CMDriverPackageObject.PackageID) | Path $DriverPackageDest" -Severity 1
+							# TODO : Check if package and download folders are empty
+							# TODO : Check if driver package contains drivers
+							# TODO : If not, erase everyting and start back to the download phase
+						}
+                        Else {
+                            global:Write-LogEntry -Value "- $($Product): Creating driver package" -Severity 1
+						    $CMDriverPackageObject = New-CMDriverPackage -Name $CMDriverPackage -Path "$DriverPackageDest"
+						    global:Write-LogEntry -Value "- $($Product): New driver package name: $CMDriverPackage | ID $($CMDriverPackageObject.PackageID) | Path $DriverPackageDest" -Severity 1
+                        }
+						$CMDriverPackageID = $CMDriverPackageObject.PackageID
+						Set-CMDriverPackage -Id $CMDriverPackageID -Version $DriverRevision -DriverManufacturer $Make -DriverModel $Model
+						#Set-CMDriverPackage -Name $CMDriverPackage -Version $DriverRevision -DriverManufacturer $Make -DriverModel $Model
+                        Move-CMObject -FolderPath $CMDriverPackageFolder -InputObject $CMDriverPackageObject
+						global:Write-LogEntry -Value "- $($Product): Moved package '$CMDriverPackage' ($CMDriverPackageID) to '$CMDriverPackageFolder'" -Severity 1
+						# Check For Driver Package
+						$ConfigMgrDriverPackage = Get-CMDriverPackage -Fast -Id $CMDriverPackageID | Select-Object PackageID, Version | Where-Object {
+							$_.Version -eq $DriverRevision
+						}
 					} catch {
-						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message) $($_.Exception.InnerException)" -Severity 3
+						global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message) $($_.Exception.InnerException) (l.$($_.InvocationInfo.ScriptLineNumber))" -Severity 3
 					}
 					global:Write-LogEntry -Value "- $($Product): Running driver import process (this might take several minutes)" -Severity 1
-					if ($ConfigMgrDriverPackage.PackageID -ne $null) {
+					[String]$CMDriverPackageID = $ConfigMgrDriverPackage.PackageID
+					if ("$CMDriverPackageID" -ne '') {
 						# Import Driver Loop
 						try {
 							$DriverImportStart = (Get-Date)
 							global:Write-LogEntry -Value "- $($Product): Import start time is $DriverImportStart" -Severity 1
 							$DriverNo = 1
 							
+							$ImportErrorCount = 0
 							foreach ($DriverINF in $DriverINFFiles) {
-								$DriverInfo = Import-CMDriver -UncFileLocation "$($DriverINF.FullName)" -ImportDuplicateDriverOption AppendCategory -EnableAndAllowInstall $True -AdministrativeCategory $DriverCategory | Select-Object CI_ID
-								global:Write-LogEntry -Value "- $($Product): Adding driver $($DriverINF.FullName | Split-Path -Leaf) to driver pack" -Severity 1
-								Add-CMDriverToDriverPackage -DriverID $DriverInfo.CI_ID -DriverPackageName "$($CMDriverPackage)"
-								$DriverNo++
+                                $RetryCount = 0
+                                :ImportDriverLoop While ($RetryCount -lt 10) {
+                                    Try {
+								        $DriverInfo = Import-CMDriver -UncFileLocation "$($DriverINF.FullName)" -ImportDuplicateDriverOption AppendCategory -EnableAndAllowInstall $True -AdministrativeCategory $DriverCategory | Select-Object CI_ID
+								        global:Write-LogEntry -Value "- $($Product): Adding driver $($DriverINF.FullName | Split-Path -Leaf) to driver pack" -Severity 1
+								        Add-CMDriverToDriverPackage -DriverID $DriverInfo.CI_ID -DriverPackageId $CMDriverPackageID
+								        $DriverNo++
+                                        break ImportDriverLoop
+                                    }
+                                    Catch {
+                                        If ($_.Exception.Message -match 'Lock on object') {
+                                            If ($RetryCount -eq 0) {
+                                                global:Write-ErrorOutput -Message "[Error] Package '$CMDriverPackage' ($CMDriverPackageID) is locked, will retry every 60 seconds for 10 minutes - $($_.Exception.Message)" -Severity 3
+                                            }
+                                            Start-Sleep -Seconds 60                                            
+								            global:Write-LogEntry -Value "- $($Product): retrying..." -Severity 2
+                                            $RetryCount++
+                                        }
+										ElseIf ($ImportErrorCount -ge 10) {
+                                            Throw "Too many errors have occured, stopping driver import - $($_.Exception.Message)" 
+										}
+                                        Else {
+                                            global:Write-ErrorOutput -Message "[Error] Couldn't add driver $($DriverINF.FullName | Split-Path -Leaf) to driver pack - $($_.Exception.Message)" -Severity 3
+                                            break ImportDriverLoop
+											$ImportErrorCount++
+                                        }
+                                    }
+                                }
 							}
 							
 							$DriverImportEnd = (Get-Date)
 							global:Write-LogEntry -Value "- $($Product): Import end time is $DriverImportEnd" -Severity 1
 							$DriverImportDuration = $DriverImportEnd - $DriverImportStart
-							global:Write-LogEntry -Value "- $($Product): Import process duration was $($DriverImportDuration.Minutes) minutes $($DriverImportDuration.Minutes) seconds" -Severity 1
-							global:Write-LogEntry -Value "- $($Product): Driver package $($ConfigMgrDriverPackage.PackageID) created successfully" -Severity 1
+							global:Write-LogEntry -Value ('- {0}: Import process duration was {1:dd}d {1:hh}h {1:mm}m {1:ss}s' -f $Product, $DriverImportDuration) -Severity 1
+							global:Write-LogEntry -Value "- $($Product): Driver package $CMDriverPackageID created successfully" -Severity 1
 							# =============== Distrubute Content =================
-							global:Write-LogEntry -Value "- $($Product): Distributing $($ConfigMgrDriverPackage.PackageID)" -Severity 1
-							Distribute-Content -Product $Product -PackageID $ConfigMgrDriverPackage.PackageID -ImportInto $ImportInto
+							global:Write-LogEntry -Value "- $($Product): Distributing $CMDriverPackageID" -Severity 1
+							Distribute-Content -Product $Product -PackageID $CMDriverPackageID -ImportInto $ImportInto
 						} catch {
 							global:Write-ErrorOutput -Message "[Error] - $($_.Exception.Message)" -Severity 3
 						}
@@ -16264,20 +16839,33 @@ AABJRU5ErkJgggs='))
 						
 						global:Write-LogEntry -Value "- $($Product): Downloading $($DriverCab)" -Severity 1
 						global:Write-LogEntry -Value "- $($Product): Downloading from URL: $($DriverDownload)" -Severity 1
-						Start-BitsTransfer -DisplayName "$Model-DriverDownload" -Source $DriverDownload -Destination "$($DownloadRoot + $Model + '\Driver Cab\' + $DriverCab)" -Asynchronous
+						Start-Job -Name "$Model-DriverDownload" -ScriptBlock $ContentDownloadJob -ArgumentList ($DownloadRoot, $Model, $DriverCab, $DriverDownload, $global:BitsProxyOptions, $global:BitsOptions, $global:ProxySettingsSet)
+						#Start-BitsTransfer -DisplayName "$Model-DriverDownload" -Source $DriverDownload -Destination "$($DownloadRoot + $Model + '\Driver Cab\' + $DriverCab)" -Asynchronous
 						Start-Sleep -Seconds 5
-						while ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
+						while ($null -ne ($BTF = Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue) -and $BTF.JobState -notmatch "Transferred|Suspended|Error") {
+							#while ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
 							Invoke-BitsJobMonitor -BitsJobName "$Model-DriverDownload" -DownloadSource $DriverDownload
 						}
 						if ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -eq "Transferred") {
 							Get-BitsTransfer -Name "$Model-DriverDownload" | Complete-BitsTransfer
-						} else {
+						}
+						ElseIf ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -eq "Error") {
+							$BTSError = (Get-BitsTransfer -Name "$Model-DriverDownload").ErrorDescription
+							global:Write-ErrorOutput -Message "[Error] - $BTSError" -Severity 3
+							Get-BitsTransfer -Name "$Model-DriverDownload" | Remove-BitsTransfer
+                            $global:BitsJobByteSize = 0
+						}
+                        ElseIf ($null -eq (Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue)) {
+                            global:Write-LogEntry -Value "BitsTransfer job cannot be found." -Severity 2
+                        }
+						else {
 							Write-Host "Removing Bits Transfer"
 							global:Write-LogEntry -Value "- [Error] - Unable to resume BitsTransfer job. Removing $Model-DriverDownload job" -Severity 1
 							Get-BitsTransfer -Name "$Model-DriverDownload" | Remove-BitsTransfer
 						}
 						
-						if ([string]::IsNullOrEmpty($global:BitsJobByteSize)) {
+                        global:Write-LogEntry -Value "- DEBUG - Job byte size : $global:BitsJobByteSize (Null or empty : $([string]::IsNullOrEmpty($global:BitsJobByteSize)) || Equals 0 : $($global:BitsJobByteSize -eq 0))" -Severity 1
+						if ([string]::IsNullOrEmpty($global:BitsJobByteSize) -or ($global:BitsJobByteSize -eq 0)) {
 							# Cater for Dell inconsistency in download URL
 							if ($Make -eq "Dell") {
 								$DriverDownload = $DriverDownload.Replace("dl.dell.com", "downloads.dell.com")
@@ -16286,14 +16874,24 @@ AABJRU5ErkJgggs='))
 								global:Write-LogEntry -Value "- $($Product): Downloading from URL: $($DriverDownload)" -Severity 1
 								global:Write-LogEntry -Value "- $($Product): Attempting download again" -Severity 1
 								Start-Job -Name "$Model-DriverDownload" -ScriptBlock $ContentDownloadJob -ArgumentList ($DownloadRoot, $Model, $DriverCab, $DriverDownload, $global:BitsProxyOptions, $global:BitsOptions, $global:ProxySettingsSet)
-								Start-BitsTransfer -DisplayName "$Model-DriverDownload" -Source $DriverDownload -Destination "$($DownloadRoot + $Model + '\Driver Cab\' + $DriverCab)" -Asynchronous
+								#Start-BitsTransfer -DisplayName "$Model-DriverDownload" -Source $DriverDownload -Destination "$($DownloadRoot + $Model + '\Driver Cab\' + $DriverCab)" -Asynchronous
 								Start-Sleep -Seconds 5
-								while ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
+								while ($null -ne ($BTF = Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue) -and $BTF.JobState -notmatch "Transferred|Suspended|Error") {
+									#while ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
 									Invoke-BitsJobMonitor -BitsJobName "$Model-DriverDownload" -DownloadSource $DriverDownload
 								}
 								if ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -eq "Transferred") {
 									Get-BitsTransfer -Name "$Model-DriverDownload" | Complete-BitsTransfer
-								} else {
+								}
+								ElseIf ((Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue).JobState -eq "Error") {
+									$BTSError = (Get-BitsTransfer -Name "$Model-DriverDownload").ErrorDescription
+									global:Write-ErrorOutput -Message "[Error] - $BTSError" -Severity 3
+									Get-BitsTransfer -Name "$Model-DriverDownload" | Remove-BitsTransfer
+								}
+                                ElseIf ($null -eq (Get-BitsTransfer -Name "$Model-DriverDownload" -ErrorAction SilentlyContinue)) {
+                                    global:Write-LogEntry -Value "BitsTransfer job cannot be found." -Severity 2
+                                }
+								else {
 									Write-Host "Removing Bits Transfer"
 									global:Write-LogEntry -Value "- [Error] - Unable to resume BitsTransfer job. Removing $Model-DriverDownload job" -Severity 1
 									Get-BitsTransfer -Name "$Model-DriverDownload" | Remove-BitsTransfer
@@ -16316,7 +16914,8 @@ AABJRU5ErkJgggs='))
 						global:Write-LogEntry -Value "SoftPaq: Downloading from URL: $($HPSoftPaqURL)" -Severity 1
 						Start-BitsTransfer -DisplayName "$HPSoftPaqID-SoftPaqDownload" -Source $HPSoftPaqURL -Destination "$HPSoftPaqPkgPath" -Asynchronous
 						Start-Sleep -Seconds 5
-						while ((Get-BitsTransfer -Name "$HPSoftPaqID-SoftPaqDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
+						while ($null -ne ($BTF = Get-BitsTransfer -Name "$HPSoftPaqID-SoftPaqDownload" -ErrorAction SilentlyContinue) -and $BTF.JobState -notmatch "Transferred|Suspended|Error") {
+							#while ((Get-BitsTransfer -Name "$HPSoftPaqID-SoftPaqDownload" -ErrorAction SilentlyContinue).JobState -notmatch "Transferred|Suspended") {
 							Invoke-BitsJobMonitor -BitsJobName "$HPSoftPaqID-SoftPaqDownload" -DownloadSource $DriverDownload
 						}
 						if ((Get-BitsTransfer -Name "$HPSoftPaqID-SoftPaqDownload" -ErrorAction SilentlyContinue).JobState -eq "Transferred") {
@@ -16407,6 +17006,7 @@ AABJRU5ErkJgggs='))
 			# Validate Download Path For BIOS & Driver Downloads
 			if ((Test-Path -Path $DownloadPathTextBox.Text) -eq $true) {
 				$DownloadPath = [string]$DownloadPathTextBox.Text
+				Add-TrustedSite -Path "$DownloadPath" -Verbose
 				global:Write-LogEntry -Value "- Pre-Check: Download path set To $DownloadPath" -Severity 1
 			} else {
 				global:Write-ErrorOutput -Message "[Error] - UNC download path specified could not be found $($DownloadPathTextBox.Text)" -Severity 3
@@ -16417,6 +17017,17 @@ AABJRU5ErkJgggs='))
 				if (![string]::IsNullOrEmpty($PackagePathTextBox.Text)) {
 					if ((Test-Path -path $PackagePathTextBox.Text) -eq $true) {
 						$PackagePath = [string]$PackagePathTextBox.Text
+						Switch ($DownloadComboBox.Text) {
+							'Drivers' {
+								$PackagePath = "$PackagePath\$Script:DriverPkgSourceFolderName"
+							}
+							'BIOS' {
+								$PackagePath = "$PackagePath\$Script:BIOSPkgSourceFolderName"
+							}
+							Default {
+								$PackagePath = "$PackagePath\$Script:DriverPkgSourceFolderName"
+							}
+						}
 					} else {
 						global:Write-ErrorOutput -Message "[Error] - UNC package path specified could not be found $($PackagePathTextBox.Text)" -Severity 3
 						$ValidationErrors++
@@ -16870,7 +17481,7 @@ AABJRU5ErkJgggs='))
 											}
 										}
 										if ($NewBIOSAvailable -eq $true) {
-											global:Write-LogEntry -Value "- BIOS package in Dell XML ($BIOSVer) is older than the current latest available package from ConfigMgr ($([string]$CurrentBIOSPackage.Version))." -Severity 2
+											global:Write-LogEntry -Value "- BIOS package in Dell XML ($BIOSVer) is newer than the current latest available package from ConfigMgr ($([string]$CurrentBIOSPackage.Version))." -Severity 2
 										} else {
 											global:Write-LogEntry -Value "- BIOS package already exists for $Make $Model (Version $BIOSVer)." -Severity 2
 										}
@@ -17715,14 +18326,22 @@ AABJRU5ErkJgggs='))
 						foreach ($DriverPackage in $ModelDriverPacks) {
 							if ($DriverPackage.PackageID -ne $LatestDriverPack.PackageID) {
 								global:Write-LogEntry -Value "- $($Product): Removing $($DriverPackage.Name) / Package ID $($DriverPackage.PackageID)" -Severity 1
-								Remove-CMDriverPackage -id $DriverPackage.PackageID -Force
+								try {
+									Remove-CMDriverPackage -id $DriverPackage.PackageID -Force
+								} catch [System.Exception] {
+									global:Write-LogEntry -Value "[Warning] - Unable to remove CM driver package $($DriverPackage.PackageI). $($_.Exception.Message)" -Severity 2
+								}
 							}
 						}
 					}
 					if ($ModelDriverPacks.Count -gt "1") {
 						$LegacyDriverPack = $ModelDriverPacks | Select-Object -Last 1
 						global:Write-LogEntry -Value "- $($Product): Removing $($LegacyDriverPack.Name) / Package ID $($LegacyDriverPack.PackageID)" -Severity 1
-						Remove-CMDriverPackage -id $LegacyDriverPack.PackageID -Force
+						try {
+							Remove-CMDriverPackage -id $LegacyDriverPack.PackageID -Force
+						} catch [System.Exception] {
+							global:Write-LogEntry -Value "[Warning] - Unable to remove CM driver package $($LegacyDriverPack.PackageI). $($_.Exception.Message)" -Severity 2
+						}
 					}
 					
 					# Standard package logic
@@ -17741,7 +18360,11 @@ AABJRU5ErkJgggs='))
 						foreach ($DriverPackage in $ModelDriverPacks) {
 							if ($DriverPackage.PackageID -ne $LatestDriverPackage.PackageID) {
 								global:Write-LogEntry -Value "- $($Product): Removing $($DriverPackage.Name) / Package ID $($DriverPackage.PackageID)" -Severity 1
-								Remove-CMPackage -id $DriverPackage.PackageID -Force
+								try {
+									Remove-CMPackage -id $DriverPackage.PackageID -Force
+								} catch [System.Exception] {
+									global:Write-LogEntry -Value "[Warning] - Unable to remove CM package $($DriverPackage.PackageI). $($_.Exception.Message)" -Severity 2
+								}
 							}
 						}
 					}
@@ -17758,7 +18381,11 @@ AABJRU5ErkJgggs='))
 						foreach ($BIOSPackage in $ModelBIOSPackages) {
 							if ($BIOSPackage.PackageID -ne $LatestBIOSPackage.PackageID) {
 								global:Write-LogEntry -Value "- $($Product): Removing $($BIOSPackage.Name) / Package ID $($BIOSPackage.PackageID)" -Severity 1
-								Remove-CMPackage -id $BIOSPackage.PackageID -Force
+								try {
+									Remove-CMPackage -id $BIOSPackage.PackageID -Force
+								} catch [System.Exception] {
+									global:Write-LogEntry -Value "[Warning] - Unable to remove CM BIOS package $($BIOSPackage.PackageI). $($_.Exception.Message)" -Severity 2
+								}
 							}
 						}
 					}
@@ -17800,7 +18427,17 @@ AABJRU5ErkJgggs='))
 			
 			# Directory used by ConfigMgr for packages
 			if ($ImportInto -like "*ConfigMgr*") {
-				$PackageRoot = [string]$(Join-Path -Path $($PackagePathTextBox.text) -ChildPath "\$Make\")
+				Switch ($DownloadComboBox.Text) {
+					'Drivers' {
+						$PackageRoot = [string]$(Join-Path -Path $($PackagePathTextBox.text) -ChildPath "\$Script:DriverPkgSourceFolderName\$Make\")
+					}
+					'BIOS' {
+						$PackageRoot = [string]$(Join-Path -Path $($PackagePathTextBox.text) -ChildPath "\$Script:BIOSPkgSourceFolderName\$Make\")
+					}
+					Default {
+						$PackageRoot = [string]$(Join-Path -Path $($PackagePathTextBox.text) -ChildPath "\$Script:DriverPkgSourceFolderName\$Make\")
+					}
+				}
 			} elseif ($ImportInto -match "Download") {
 				$PackageRoot = $DownloadRoot
 			}
@@ -17954,8 +18591,14 @@ AABJRU5ErkJgggs='))
 						}
 						foreach ($LegacySource in $LegacySources) {
 							if ($LegacySource.FullName -like "*$($DownloadPathTextBox.Text)*") {
-								global:Write-LogEntry -Value "- $($Product): Removing source content from $($LegacySource.FullName)" -Severity 1
-								Remove-Item -Path $LegacySource.FullName -Recurse -Force
+								if ([boolean](Test-Path -Path $LegacySource.FullName) -eq $true) {
+									try {
+										global:Write-LogEntry -Value "- $($Product): Removing source content from $($LegacySource.FullName)" -Severity 1
+										Remove-Item -Path $LegacySource.FullName -Recurse -Force
+									} catch [System.Exception] {
+										global:Write-LogEntry -Value "[Warning] - Error removing source content from $($LegacySource.FullName). $($_.Exception.Message)" -Severity 2
+									}
+								}
 							}
 						}
 						# Remove empty folders
@@ -17964,8 +18607,14 @@ AABJRU5ErkJgggs='))
 						}
 						foreach ($EmptySource in $EmptySources) {
 							if ($EmptySource.FullName -like "*$($DownloadPathTextBox.Text)*") {
-								global:Write-LogEntry -Value "- $($Product): Removing empty source content from $($EmptySource.FullName)" -Severity 1
-								Remove-Item -Path $EmptySource.FullName -Recurse -Force
+								if ([boolean](Test-Path -Path $EmptySource.FullName ) -eq $true) {
+									try {
+										global:Write-LogEntry -Value "- $($Product): Removing empty source content from $($EmptySource.FullName)" -Severity 1
+										Remove-Item -Path $EmptySource.FullName -Recurse -Force
+									} catch [System.Exception] {
+										global:Write-LogEntry -Value "[Warning] - Error removing source content from $($EmptySource.FullName ). $($_.Exception.Message)" -Severity 2
+									}
+								}
 							}
 						}
 					}
@@ -18208,17 +18857,17 @@ AABJRU5ErkJgggs='))
 			$Content = $WebClient.DownloadString("http://" + $($URL.Host))
 			global:Write-LogEntry -Value "Proxy: Connected to $URL successfully" -Severity 1
 			$global:InvokeProxyOptions = @{
-				'Proxy'					     = "$global:ProxyServer";
+				'Proxy'					     = "$ProxyServer"# -replace 'https*://';
 				'ProxyUseDefaultCredentials' = $true
 			}
 			$global:BitsProxyOptions = @{
 				'RetryInterval'	      = "60";
 				'RetryTimeout'	      = "180";
-				'ProxyList'		      = $global:ProxyServer;
+				'ProxyList'		      = [uri[]]($ProxyServer -replace 'https*://');
 				'ProxyAuthentication' = "Negotiate";
 				'ProxyCredential'	  = $global:ProxyCredentials;
 				'ProxyUsage'		  = "Override";
-				'Priority'		      = "Foreground"
+				'Priority'		      = "Normal"
 			}
 			$global:ProxySettingsSet = $true
 			global:Write-LogEntry -Value "Proxy: Global proxy settings set for web/bits transfers" -Severity 1
@@ -18383,6 +19032,15 @@ AABJRU5ErkJgggs='))
 					$PackagePrefix = "$PackageType Retired "
 					$State = "retired"
 				}
+                "*Windows 11 25H2*"{
+					$Win11Version = "25H2"
+				}
+				"*Windows 11 24H2*"{
+					$Win11Version = "24H2"
+				}
+				"*Windows 11 23H2*"{
+					$Win11Version = "23H2"
+				}
 				"*Windows 11 22H2*"{
 					$Win11Version = "22H2"
 				}
@@ -18528,24 +19186,25 @@ AABJRU5ErkJgggs='))
 		$ConfigMgrPkg = {
 			
 			# Create ConfigMgr Package
-			$PackageRoot = Join-Path -Path $PackagePathTextBox.Text.Trimend("\") -ChildPath "\$Make\"
+			$PackageRoot = $PackagePathTextBox.Text.Trimend("\") #Join-Path -Path $PackagePathTextBox.Text.Trimend("\") -ChildPath "\$Make\"
 			$SiteCode = $SiteCodeText.Text
 			switch ($CustomPkgType.Text) {
 				"Driver" {
-					$ConfigMgrPackageDest = ("$PackageRoot" + "$Model" + "\" + "$OperatingSystem-$Architecture-$DriverRevision")
+					$ConfigMgrPackageDest = ("$PackageRoot" + $Script:DriverPkgSourceFolderName + "\$Make\" + "$Model" + "\" + "$OperatingSystem-$Architecture-$DriverRevision")
 					$ConfigMgrPackageRevision = $DriverRevision
 					$ConfigMgrPackage = ("Drivers - " + "$Make " + $Model + " - " + $OperatingSystem + " " + $Architecture)
 					$ConfigMgrPackageType = "Drivers"
-					$ConfigMgrPackageFolder = ($SiteCode + ":" + "\Package" + "\Driver Packages" + "\$Make")
+					$ConfigMgrPackageFolder = ($SiteCode + ":" + "\Package" + $ConfigMgrPackageTestDriverFolderName)
 				}
 				"BIOS" {
-					$ConfigMgrPackageDest = ("$PackageRoot" + "$Model" + "\" + "BIOS\$BIOSRevision")
+					$ConfigMgrPackageDest = ("$PackageRoot" + $Script:BIOSPkgSourceFolderName + "\$Make\" + "$Model" + "\" + "BIOS\$BIOSRevision")
 					$ConfigMgrPackageRevision = $BIOSRevision
 					$ConfigMgrPackage = ("BIOS Update - " + "$Make " + $Model)
 					$ConfigMgrPackageType = "BIOS"
-					$ConfigMgrPackageFolder = ($SiteCode + ":" + "\Package" + "\BIOS Packages" + "\$Make")
+					$ConfigMgrPackageFolder = ($SiteCode + ":" + "\Package" + $ConfigMgrPackageTestBIOSFolderName)
 				}
 			}
+			$ConfigMgrPackageDest = $ConfigMgrPackageDest -replace '\\+','\'
 			global:Write-LogEntry -Value "- Copying $ConfigMgrPackageType source files to package directory" -Severity 1
 			Set-Location -Path ($SiteCode + ":")
 			$ExistingPackageID = (Get-CMPackage -Name $ConfigMgrPackage -Fast | Select-Object PackageID, Name, Version | Where-Object {
@@ -18962,11 +19621,11 @@ AABJRU5ErkJgggs='))
 			$Manufacturer = $FallbackManufacturer.Text
 			
 			# Create ConfigMgr Package
-			$PackageRoot = Join-Path -Path $(($PackagePathTextBox.Text).Trimend("\")) -ChildPath "Driver Fallback"
+			$PackageRoot = Join-Path -Path $(($PackagePathTextBox.Text).Trimend("\")) -ChildPath "\$Script:DriverPkgSourceFolderName\Driver Fallback"
 			$DriverPackageDest = Join-Path -Path $PackageRoot -ChildPath "$Manufacturer\$WindowsVersion-$Architecture"
 			$SiteCode = $SiteCodeText.Text
 			$CMPackage = ("Driver Fallback Package - $Manufacturer - " + $WindowsVersion + " " + $Architecture)
-			$FallbackDriverFolder = ($SiteCode + ":" + "\Package" + "\Driver Packages" + "\$Manufacturer")
+			$FallbackDriverFolder = ($SiteCode + ":" + "\Package" + $Script:FallbackDriverFolderName)
 			Set-Location -Path ($SiteCode + ":")
 			$ExistingPackageID = Get-CMPackage -Name $CMPackage -Fast | Select-Object PackageID
 			if ([string]::IsNullOrEmpty($ExistingPackageID)) {
@@ -19394,7 +20053,7 @@ AABJRU5ErkJgggs='))
 			Connect-ConfigMgr
 		}
 		if (($global:ProxySettingsSet -ne $true) -and ($UseProxyServerCheckbox.Checked -eq $true)) {
-			Confirm-ProxyAccess -ProxyServer $ProxyServerInput.Text -UserName $ProxyUserInput.Text -Password $ProxyPswdInput.Text -URL "https://www.MSEndpointMgr.com"
+			Confirm-ProxyAccess -ProxyServer $ProxyServerInput.Text -UserName $ProxyUserInput.Text -Password $ProxyPswdInput.Text -URL $Script:ConfirmProxyAccessUrl
 		}
 		$MakeModelDataGrid.Rows.Clear()
 		Update-ModeList $SiteServerInput.Text $SiteCodeText.Text
@@ -19544,19 +20203,10 @@ AABJRU5ErkJgggs='))
 			global:Write-LogEntry -Value "======== MSEndpointMgr XML Logic Package ========" -Severity 1
 		}
 		
-		# Set package path	
-		switch ($PackageType) {
-			"ConfigMgr" {
-				$LogicPackagePath = Join-Path -Path $PackagePathTextBox.Text -ChildPath "MSEndpointMgr\XML Logic Package"
-			}
-			"Intune" {
-				$LogicPackagePath = Join-Path -Path $DownloadPathTextBox.Text -ChildPath "MSEndpointMgr\XML Logic Package"
-			}
-		}
-		
 		# Obtain ConfigMgr packages if required, and set XML output name
 		switch ($XMLType) {
 			"Drivers" {
+				$ChildDir = $Script:DriverPkgSourceFolderName
 				if ($PackageType -eq $ConfigMgr) {
 					$CMPackages = Get-CMPackage -Fast | Where-Object {
 						$_.Name -like "*Drivers *-*" -or $_.Name -like "Driver Fallback*"
@@ -19565,6 +20215,7 @@ AABJRU5ErkJgggs='))
 				$XMLFileName = "DriverPackages.xml"
 			}
 			"BIOS" {
+				$ChildDir = $Script:BIOSPkgSourceFolderName
 				if ($PackageType -eq $ConfigMgr) {
 					$CMPackages = Get-CMPackage -Fast | Where-Object {
 						$_.Name -like "BIOS *-*"
@@ -19573,12 +20224,23 @@ AABJRU5ErkJgggs='))
 				$XMLFileName = "BIOSPackages.xml"
 			}
 			"SoftPaqs" {
+				$ChildDir = $Script:DriverPkgSourceFolderName
 				if ($PackageType -eq $ConfigMgr) {
 					$CMPackages = Get-CMPackage -Fast | Where-Object {
 						$_.Name -like "SoftPaq -*"
 					} | Select-Object Name, PackageID, Description, Manufacturer, Version, SourceDate, PkgSourcePath
 				}
 				$XMLFileName = "SoftPaqPackages.xml"
+			}
+		}
+
+		# Set package path	
+		switch ($PackageType) {
+			"ConfigMgr" {
+				$LogicPackagePath = Join-Path -Path $PackagePathTextBox.Text -ChildPath "$ChildDir\MSEndpointMgr\XML Logic Package"
+			}
+			"Intune" {
+				$LogicPackagePath = Join-Path -Path $DownloadPathTextBox.Text -ChildPath "MSEndpointMgr\XML Logic Package"
 			}
 		}
 		
@@ -20391,6 +21053,8 @@ AABJRU5ErkJgggs='))
 		Remove-Variable -Name "PreviousDownload" -Scope Global -ErrorAction SilentlyContinue
 	}
 #endregion Source: Globals.ps1
+
+Get-BitsTransfer -Name '*SoftPaqDownload*','*BIOS download*','*Flash64w download*','*DriverDownload*' -EA Ignore | Where-Object -Property JobState -notin ('Transferring') | Remove-BitsTransfer -Verbose
 
 #Start the application
 Main ($CommandLine)
